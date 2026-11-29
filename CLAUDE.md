@@ -38,7 +38,7 @@ src/claude_retry_proxy/
   chat_nudge.py         the chat retry-nudge marker store (extracted 2026-11-24): the owned `_NudgeStore` — the lock and the bounded single-use entry table live on the instance (`_store` is the module singleton) — with the four frozen-name delegation wrappers (`_retry_nudge_remember` / `_retry_nudge_arm` / `_retry_nudge_messages_bytes` / `_retry_nudge_check`) and `RETRY_NUDGE_TTL_SECONDS` / `RETRY_NUDGE_MAX_ENTRIES`; stdlib-only leaf (hashlib/json/threading/time) that never imports its parent; production callers reach it through forwarder's re-export, the tests through `chat_nudge._store` directly
   error_body.py         the client-facing error-envelope leaf (extracted 2026-11-25): `_error_body` builds the Anthropic standard error body (`error.type` taxonomy + `error.code` discriminator + optional `request_id`) serialized with `json.dumps` because messages carry client- and exception-controlled text; stdlib-only leaf (json) whose direct consumer is forwarder (and swap_drain), re-exported through forwarder for server/chat_sse/admin_api
   swap_drain.py         the config-swap drain protocol (extracted 2026-11-25): the owned `_SwapDrain`, module singleton `_drain` — the RLock (also the config-document lock), in-flight counter, swapping flag, completion event, epoch, shared upstream-activity clock, press timestamp, and eviction counter live on the instance — behind a method surface: `admit(snapshot_fn)` (blocking admission; config/vendors/epoch snapshotted in the admitting acquisition), `release()`, lock-free `touch()` / `epoch_changed()` / `chain_abort()`, `note_eviction()` (counter under lock, trace event outside), single-flight `drain()`, atomic `status_snapshot()`, RLock-reentrant `bump_epoch()`, `complete()`; plus the retry-loop collaborators `_interruptible_sleep` / `_swap_abort_tuple`; imports leaves only (threading/time/error_body/settings/sinks); production callers reach it through forwarder's re-export, cross-module state access attribute-form on the singleton, the state fields never re-exported as module names
-  compat.py             the compatibility learner: the `COMPAT_FEATURES` registry (two features — `context_management` in anthropic mode, `reasoning_field` in chat mode) whose descriptors own their mode, presence test, matcher, field set and retry budget; COMPAT_* policy constants; the owned `_CompatState` state object (default-param `state=` injection); the `context_management` state machine with its 400-shape matchers and its retry lock, and the `reasoning_field` credit learner (a per-key in-memory credit; the switch thresholds are `models.json` policy, `reasoning_field_switch`) with its lock-free, key-free rescue (its passes repair the forwarded body rather than re-rolling) and matcher, plus its demanding-turn-scoped presence gate (`_reasoning_present`: reasoning on the last `tool_use`-bearing assistant turn, read from the raw client body) (extracted from server.py; the probe-outcome + retry orchestration slice lives in forwarder.py, which imports this module — `_compat_retry_lock` is dual-read)
+  compat.py             the compatibility learner: the `COMPAT_FEATURES` registry (three features — `context_management` and `late_tool_blocks` in anthropic mode, `reasoning_field` in chat mode; a mode may host several features when listed in `COMPAT_MULTI_FEATURE_MODES`, dispatched in registry order via `_features_for_mode`) whose descriptors own their mode, presence test, matcher, field set, retry budget and (for the strip-state features) strip mutator; COMPAT_* policy constants; the owned `_CompatState` state object (default-param `state=` injection); the anthropic strip-state state machine (`context_management` with its 400-shape matchers, `late_tool_blocks` with its deliberately-generic 400 matcher, sharing one retry lock), and the `reasoning_field` credit learner (a per-key in-memory credit; the switch thresholds are `models.json` policy, `reasoning_field_switch`) with its lock-free, key-free rescue (its passes repair the forwarded body rather than re-rolling) and matcher, plus its demanding-turn-scoped presence gate (`_reasoning_present`: reasoning on the last `tool_use`-bearing assistant turn, read from the raw client body) (extracted from server.py; the probe-outcome + retry orchestration slice lives in forwarder.py, which imports this module — `_compat_retry_lock` is dual-read)
   sanitize.py           error-text redaction leaf: `sanitize_error`, the chokepoint for text reaching stderr, trace `error` fields and client-facing error bodies
   sinks.py              sink class family: private `_Sink` base, `TraceSink` (JSONL append + counters + markers), `StateSink` (atomic state document), shared `_SinkHealth` failure reporter, process-wide pair + `configure()`
   settings.py           env-derived settings singleton: `SETTINGS` value object (the `PROXY_*` limits/flags, runtime paths incl. state/compat files, mode values) + `resolve_trace_file` — built at import from env, adjusted by the startup sequence (`lifecycle.run_server`); imported by both the server and the CLI
@@ -146,10 +146,12 @@ for the rest.
   5. Forward upstream; retry **429** and **503** / connection errors with
      jittered exponential backoff. **The outgoing body is built once, before
      the retry loop, and never re-transformed** — the loop re-sends the same
-     bytes. (Two compatibility retries are the exception — the
-     `context_management` stripped retry and the `reasoning_field` rescue
-     passes: both re-enter the forward path from the *client* body, so those do
-     re-run the transform.) See
+     bytes. (Three compatibility retries are the exception — the two
+     anthropic-mode stripped retries (`context_management`, `late_tool_blocks`)
+     and the `reasoning_field` rescue passes. The two stripped retries re-enter
+     from the *outbound* body — the bytes actually sent, so other learned
+     strips are preserved — while the `reasoning_field` rescue re-enters from
+     the client body; those do re-run the transform.) See
      [doc/architecture.html#retry](doc/architecture.html#retry).
   6. **Response model rewriting.** The tier name is resolved from the request
      body at entry and threaded through the call chain. Rewriting uses that
@@ -266,7 +268,7 @@ for the rest.
 | `PROXY_TRACE_FILE` | `~/.claude/logs/proxy-trace.jsonl` | Trace log path |
 | `PROXY_KEYS_PATH` | `~/.claude/keys-index.json` | Keys file path (encrypted or plain JSON) |
 | `PROXY_STATE_FILE` | `~/.claude/proxy/proxy-state.json` | State file path override (added 2026-08-28). The server heartbeat writes PID/port/start_time to this file; `claude-retry-proxy stop`/`status`/`reload` read it. Override for test and script isolation. |
-| `PROXY_FEATURE_COMPAT_FILE` | `~/.claude/proxy/feature-compatibility.json` | Compatibility state file path (added 2026-09-02). Stores learned per-provider field incompatibility. Override for test and script isolation. |
+| `PROXY_FEATURE_COMPAT_FILE` | `~/.claude/proxy/feature-compatibility.json` | Compatibility state file path (added 2026-09-02). Stores learned per-provider feature incompatibility (the strip-state features and the reasoning selection). Override for test and script isolation. |
 | `PROXY_CHAT_RETRY_NUDGE` | the `[proxy nudge] …` text | Retry-nudge text (added 2026-10-06), chat mode: appended as a trailing user message to a retry that recovers an errored unfinished tool turn. Unset = default text; empty, whitespace-only, or >4096 chars **disables the feature** (`""` is the kill switch — unlike the numeric vars, blank/oversize is not defaulted). Read at startup. |
 
 [doc/configuration.html#env-vars](doc/configuration.html#env-vars) is the
@@ -374,6 +376,7 @@ what you need in context, and the link has the rest.
 | A swap has **no wall-clock cap**: live work is waited to completion and only silence is evicted (retryably, `config_swap_restart`) — the consequence being that an unbounded drain blocks all new admissions, with `stop` / `/admin/shutdown` as the escape hatches | [doc/architecture.html#config-swap](doc/architecture.html#config-swap) |
 | Readiness is two-phase: the `READY` marker (5 s), then a TCP probe (2 s); a port held by another listener is refused before `READY` (POSIX `SO_REUSEADDR`, Windows plain bind — Windows `SO_REUSEADDR` would permit a second `LISTEN`), and start-failure diagnostics read only the current attempt's stderr window | [doc/operations.html#readiness](doc/operations.html#readiness) |
 | A client-write `OSError` outside `_DISCONNECT_ERRORS` can be misread as a connection error and re-issue the POST | [doc/architecture.html#disconnects](doc/architecture.html#disconnects) |
+| Mid-conversation tool announcements (`tool_addition`/`tool_removal`) are a learnable anthropic-mode feature (`late_tool_blocks`), stripped only after a confirmed rejection, alongside `context_management` | [doc/compatibility.html](doc/compatibility.html) |
 
 ## Refactoring
 
@@ -399,9 +402,11 @@ what you need in context, and the link has the rest.
   - [operations.html](doc/operations.html) — CLI, readiness, passphrase, admin
     API and CSRF, shutdown, runtime artifacts
   - [compatibility.html](doc/compatibility.html) — the learner registry: the
-    `context_management` state machine (constants, states, transitions,
-    suppression) and the `reasoning_field` credit learner (selection, credit
-    rule, rescue), plus the shared persistence and events
+    two anthropic strip-state features (`context_management` and
+    `late_tool_blocks` — constants, states, transitions, suppression, the
+    deliberately-generic 400 matcher, and the multiplicity rule) and the
+    `reasoning_field` credit learner (selection, credit rule, rescue), plus the
+    shared persistence and events
   - [trace-log.html](doc/trace-log.html) — entry schema, event inventory,
     `--all`, permissions, pruning, analysis
   - [test-catalog.html](doc/test-catalog.html) — suite layout, the per-test

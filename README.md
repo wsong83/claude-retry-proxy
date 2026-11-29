@@ -419,7 +419,7 @@ Three modes are supported:
 
 | Mode | API Endpoint | Auth Header | Description |
 |------|-------------|-------------|-------------|
-| `anthropic` | `{url}/v1/messages` | `x-api-key` | Anthropic Messages API (default). Request/response body is model-name-rewritten; the `context_management` field is conditionally stripped for learned-unsupported providers. SSE streaming forwarded+rewritten verbatim. |
+| `anthropic` | `{url}/v1/messages` | `x-api-key` | Anthropic Messages API (default). Request/response body is model-name-rewritten; the `context_management` field and the client's mid-conversation tool-announcement blocks (`tool_addition`/`tool_removal`) are conditionally stripped for learned-unsupported providers. SSE streaming forwarded+rewritten verbatim. |
 | `chat` | `{url}/v1/chat/completions` | `Authorization: Bearer` | OpenAI Chat Completions API. Request body transformed from Anthropic Messages to Chat Completions format; response body transformed back to Anthropic Messages. SSE streaming is synthesized from OpenAI SSE. `count_tokens` returns 400. |
 | `response` | `{url}/v1/responses` | `Authorization: Bearer` | OpenAI Responses API. Request body transformed from Anthropic Messages to Responses format (buffered: full text/tool history, stream forced false); response body transformed back to Anthropic Messages. `count_tokens` returns 400. |
 
@@ -577,7 +577,7 @@ re-read — a possibly pre-swap row must never be left pressable, because
 | `PROXY_TRACE_FILE` | `~/.claude/logs/proxy-trace.jsonl` | path | Trace log location |
 | `PROXY_KEYS_PATH` | `~/.claude/keys-index.json` | path | Keys file location (encrypted or plain JSON) |
 | `PROXY_STATE_FILE` | `~/.claude/proxy/proxy-state.json` | path | State file path override. The server heartbeat writes PID/port/start_time here; `claude-retry-proxy stop`/`status`/`reload` read it. Override for test and script isolation. |
-| `PROXY_FEATURE_COMPAT_FILE` | `~/.claude/proxy/feature-compatibility.json` | path | Compatibility state file path. Stores learned per-provider field incompatibility. Override for test and script isolation. |
+| `PROXY_FEATURE_COMPAT_FILE` | `~/.claude/proxy/feature-compatibility.json` | path | Compatibility state file path. Stores learned per-provider feature incompatibility (the strip-state features and the reasoning selection). Override for test and script isolation. |
 | `PROXY_CHAT_RETRY_NUDGE` | `[proxy nudge] Your previous turn ended without a tool call. If you intended to call a tool, emit that tool call now and continue the task.` | unset = default; empty, blank, or >4096 chars = **disabled** | Chat mode only. Text injected as a trailing user message into the retry that recovers a turn errored as unfinished (nudging the model to emit the tool call it narrated). `PROXY_CHAT_RETRY_NUDGE=""` is the kill switch; a restart or relaunch applies it. |
 
 Backoff is `PROXY_INITIAL_DELAY * 2**attempt`, capped at `PROXY_MAX_DELAY`.
@@ -775,7 +775,7 @@ detailed reference, indexed by [doc/content.html](doc/content.html):
 | [doc/provider-modes.html](doc/provider-modes.html) | The `anthropic` / `chat` / `response` modes: auth headers, path rewriting, request and response transforms, SSE, tool-call degradation |
 | [doc/configuration.html](doc/configuration.html) | the `config.json`, `models.json`, and `keys-index.json` documents, environment variables, validation rules |
 | [doc/operations.html](doc/operations.html) | CLI commands, readiness protocol, passphrase handling, admin API and CSRF, shutdown, runtime artifacts |
-| [doc/compatibility.html](doc/compatibility.html) | The compatibility learner's registry: the `context_management` state machine (states, transitions, suppression) and the `reasoning_field` selection (credit rule, lock-free rescue), plus shared persistence |
+| [doc/compatibility.html](doc/compatibility.html) | The compatibility learner's registry: the two anthropic strip-state features (`context_management` and the mid-conversation tool-announcement `late_tool_blocks`) — states, transitions, suppression, and the generic 400 matcher — and the `reasoning_field` selection (credit rule, lock-free rescue), plus shared persistence |
 | [doc/trace-log.html](doc/trace-log.html) | Trace entry schema, event inventory, `--all`, file permissions, pruning, analysis |
 | [doc/test-catalog.html](doc/test-catalog.html) | Test suite layout, harness helpers, isolation, patterns, anti-patterns |
 

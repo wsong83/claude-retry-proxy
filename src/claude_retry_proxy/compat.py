@@ -1,10 +1,11 @@
 """Compatibility learner for the Claude retry proxy: learns per-provider-key
 upstream incompatibilities behind a registry of features (`COMPAT_FEATURES`).
 
-Two features:
+Three features:
   - `context_management` (anthropic mode): strips the feature and retries on a
     confirmed rejection, doubling the strip threshold on repeated rejection.
-    It holds the subsystem's only retry lock (`_compat_retry_lock`).
+    It shares the subsystem's retry lock (`_compat_retry_lock`) with
+    `late_tool_blocks`.
   - `reasoning_field` (chat mode): a saturating per-key credit learner fed by
     the top-level attempt-1 outcomes (a success credits +1 up to
     `saturation_max`; a matched complaint drains −1, and the edge to 0
@@ -12,9 +13,13 @@ Two features:
     at `saturation_on_switch`), plus a lock-free, key-free rescue that re-rolls
     the candidates for any matched complaint. Learning evidence is attempt 1
     only — rescue outcomes teach nothing.
+  - `late_tool_blocks` (anthropic mode): strips the client's mid-conversation
+    tool-announcement blocks (`tool_addition` / `tool_removal`) after a
+    confirmed generic-400 rejection, on the same learn/probe/delist state
+    machine as `context_management`.
 
-Both share the storage envelope and the persistence/lock plumbing; each owns
-its own entry field set and state vocabulary. Persisted state is
+All three share the storage envelope and the persistence/lock plumbing; each
+owns its own entry field set and state vocabulary. Persisted state is
 metadata-only; the 0o600 chmod is POSIX-only — Windows users must restrict the
 state directory ACL manually.
 """
@@ -65,6 +70,15 @@ COMPAT_REASONING_FIELDS = ("reasoning_content", "reasoning")
 # means none).
 COMPAT_REASONING_SELECTIONS = ("reasoning_content", "reasoning")
 
+# The Anthropic Messages block types Claude Code emits in mid-conversation
+# role:"system" announcement messages when tools appear or disappear. The
+# blocks are announcements: the definitions also ride in the top-level
+# `tools` array, so removing them preserves tool availability.
+LATE_TOOL_BLOCK_TYPES = ("tool_addition", "tool_removal")
+
+# Modes that may register more than one feature (dispatched in registry order).
+COMPAT_MULTI_FEATURE_MODES = ("anthropic",)
+
 
 # Owned compatibility state. The singleton `_state` is stored exactly once
 # (module level, below) and never rebound; state-touching functions take a
@@ -72,7 +86,7 @@ COMPAT_REASONING_SELECTIONS = ("reasoning_content", "reasoning")
 class _CompatState(object):
     """Learned state shared by every registered feature: the four
     context_management dicts, the reasoning_field stores, and the single
-    retry lock the anthropic feature holds."""
+    retry lock the anthropic strip-state features share."""
 
     def __init__(self):
         # In-memory learned state: {key_string: entry_dict}
@@ -127,6 +141,8 @@ def _compat_validate_constants():
     seen_modes = {}
     for descriptor in COMPAT_FEATURES.values():
         if descriptor.mode in seen_modes:
+            if descriptor.mode in COMPAT_MULTI_FEATURE_MODES:
+                continue
             print("[proxy] WARNING: compatibility features {!r} and {!r} both "
                   "claim mode {!r} — _feature_for_mode is ambiguous".format(
                       seen_modes[descriptor.mode], descriptor.name,
@@ -162,8 +178,83 @@ def _context_management_present(body_json):
     return isinstance(body_json, dict) and COMPAT_FEATURE in body_json
 
 
-def _compat_validate_context_management_entry(entry):
-    """context_management's entry validator. Total: None or a body dict."""
+def _context_management_strip(body_json):
+    """Remove the top-level feature. Returns the number of elements removed."""
+    if isinstance(body_json, dict) and COMPAT_FEATURE in body_json:
+        body_json.pop(COMPAT_FEATURE, None)
+        return 1
+    return 0
+
+
+def _late_tool_blocks_present(body_json):
+    """True when any messages[*].content list carries an announcement block.
+
+    Total: any shape it cannot interpret is False.
+    """
+    try:
+        if not isinstance(body_json, dict):
+            return False
+        messages = body_json.get("messages")
+        if not isinstance(messages, list):
+            return False
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if (isinstance(block, dict)
+                        and block.get("type") in LATE_TOOL_BLOCK_TYPES):
+                    return True
+        return False
+    except Exception:
+        return False
+
+
+def _late_tool_blocks_strip(body_json):
+    """Remove announcement blocks from every message content list.
+
+    Returns the number of blocks removed. A message whose content list is
+    left empty by the removal is dropped: the announcement carried nothing
+    else. The top-level `tools` array and the accompanying text blocks are
+    untouched. Total.
+    """
+    try:
+        if not isinstance(body_json, dict):
+            return 0
+        messages = body_json.get("messages")
+        if not isinstance(messages, list):
+            return 0
+        removed = 0
+        kept_messages = []
+        for msg in messages:
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, list):
+                kept_messages.append(msg)
+                continue
+            before = len(content)
+            kept = [b for b in content
+                    if not (isinstance(b, dict)
+                            and b.get("type") in LATE_TOOL_BLOCK_TYPES)]
+            if len(kept) == before:
+                kept_messages.append(msg)
+                continue
+            removed += before - len(kept)
+            if not kept:
+                continue
+            msg["content"] = kept
+            kept_messages.append(msg)
+        if removed:
+            body_json["messages"] = kept_messages
+        return removed
+    except Exception:
+        return 0
+
+
+def _compat_validate_strip_state_entry(entry):
+    """Shared validator for the strip-state features (context_management,
+    late_tool_blocks). Total: None or a body dict."""
     try:
         if not isinstance(entry, dict):
             return None
@@ -658,6 +749,26 @@ def _compat_rejection_match(status, resp_body):
     return _compat_message_match(data) or _compat_structured_match(data)
 
 
+def _late_tool_blocks_complaint_match(status, resp_body):
+    """Recognize the generic 400 a strict gateway returns for these blocks.
+
+    The observed qwen body carries no field-level detail
+    (`{"code": "InvalidParameter", "message": "Request body format
+    invalid"}`), so this matcher is deliberately generic: any 400 whose body
+    parses to a JSON object, EXCEPT the context_management shapes, which
+    that feature owns. Learning is guarded downstream — a match earns one
+    stripped retry and nothing is learned unless that retry succeeds.
+    """
+    if status != 400 or not resp_body:
+        return False
+    if len(resp_body) > SETTINGS.max_body_size:
+        return False
+    if _compat_rejection_match(status, resp_body):
+        return False
+    data = _compat_guarded_parse(resp_body)
+    return isinstance(data, dict)
+
+
 def _reasoning_present(body_json):
     """True when the LAST assistant message carrying a ``tool_use`` block also
     carries reasoning material whose absence a demanding provider may reject
@@ -793,14 +904,14 @@ def _compat_merge_retries(original_result, retry_result):
     return tuple(merged)
 
 
-def _compat_stripped_body(body):
-    """Derive the stripped client body (original minus the feature). None if
-    the original body does not parse as a JSON object."""
+def _compat_stripped_body(body, descriptor):
+    """Derive a stripped copy of an outbound body via its descriptor. None
+    if the body does not parse as a JSON object."""
     try:
         stripped = json.loads(body)
         if not isinstance(stripped, dict):
             return None
-        stripped.pop(COMPAT_FEATURE, None)
+        descriptor.strip_body(stripped)
         return json.dumps(stripped).encode("utf-8")
     except Exception:  # total per _compat_guarded_parse (RecursionError is not a ValueError)
         return None
@@ -935,28 +1046,32 @@ def _reasoning_entry_selection(key, state=_state):
 
 class _FeatureDescriptor(object):
     """One learnable feature: its mode scope, presence/complaint tests, entry
-    validator, and retry budget."""
+    validator, retry budget, and (strip-state features only) its strip mutator."""
 
     def __init__(self, name, mode, present, complaint_match, validate_entry,
-                 max_retries_per_request):
+                 max_retries_per_request, strip_body=None):
         self.name = name
         self.mode = mode
         self.present = present
         self.complaint_match = complaint_match
         self.validate_entry = validate_entry
         self.max_retries_per_request = max_retries_per_request
+        self.strip_body = strip_body
 
 
-# The feature registry. At most one feature may claim a given mode: the
-# `_feature_for_mode` lookup would otherwise be ambiguous (warned at startup).
+# The feature registry. Multiplicity is allowed only for the modes listed in
+# COMPAT_MULTI_FEATURE_MODES, where features are dispatched in registry order;
+# a duplicate in any other mode makes `_feature_for_mode` ambiguous (warned at
+# startup).
 COMPAT_FEATURES = {
     COMPAT_FEATURE: _FeatureDescriptor(
         name=COMPAT_FEATURE,
         mode="anthropic",
         present=_context_management_present,
         complaint_match=_compat_rejection_match,
-        validate_entry=_compat_validate_context_management_entry,
+        validate_entry=_compat_validate_strip_state_entry,
         max_retries_per_request=COMPAT_MAX_RETRIES_PER_REQUEST,
+        strip_body=_context_management_strip,
     ),
     "reasoning_field": _FeatureDescriptor(
         name="reasoning_field",
@@ -966,11 +1081,25 @@ COMPAT_FEATURES = {
         validate_entry=_compat_validate_reasoning_entry,
         max_retries_per_request=COMPAT_REASONING_MAX_RETRIES_PER_REQUEST,
     ),
+    "late_tool_blocks": _FeatureDescriptor(
+        name="late_tool_blocks",
+        mode="anthropic",
+        present=_late_tool_blocks_present,
+        complaint_match=_late_tool_blocks_complaint_match,
+        validate_entry=_compat_validate_strip_state_entry,
+        max_retries_per_request=COMPAT_MAX_RETRIES_PER_REQUEST,
+        strip_body=_late_tool_blocks_strip,
+    ),
 }
 
 
+def _features_for_mode(mode):
+    """Every registered feature whose mode scope matches, in registry order."""
+    return [d for d in COMPAT_FEATURES.values() if d.mode == mode]
+
+
 def _feature_for_mode(mode):
-    """The single registered feature whose mode scope matches, or None."""
+    """The first registered feature whose mode scope matches, or None."""
     for descriptor in COMPAT_FEATURES.values():
         if descriptor.mode == mode:
             return descriptor

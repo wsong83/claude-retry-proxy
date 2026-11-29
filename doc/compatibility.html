@@ -10,7 +10,7 @@
 
 <h1>Compatibility Learner<span class="sub">How the proxy learns, per provider-model pair, what an upstream will accept</span></h1>
 
-<p><strong>Last updated:</strong> 2026-11-16</p>
+<p><strong>Last updated:</strong> 2026-11-29</p>
 
 <p>Third-party providers that speak the Anthropic wire format do not always implement every
 field, and they disagree about how to echo an assistant turn's reasoning. Neither fact can be
@@ -18,28 +18,35 @@ known in advance, and neither failure is visible to you — the request simply f
 proxy <em>learns</em> both, per provider-model pair, and adapts.</p>
 
 <p>The learner is a registry of <strong>features</strong>, each naming a policy the proxy runs
-for a request that carries the thing it cares about. Two are registered:</p>
+for a request that carries the thing it cares about. Three are registered:</p>
 
 <table>
 <tr><th>Feature</th><th>Mode</th><th>Learns</th></tr>
 <tr><td><code>context_management</code></td><td><code>anthropic</code></td>
     <td>Which upstreams reject the field — strips it, and re-tests whether support has arrived</td></tr>
+<tr><td><code>late_tool_blocks</code></td><td><code>anthropic</code></td>
+    <td>Which upstreams reject the client's mid-conversation tool-announcement blocks
+        (<code>tool_addition</code> / <code>tool_removal</code>) — strips them after a confirmed
+        rejection, on the same learn/probe/delist state machine</td></tr>
 <tr><td><code>reasoning_field</code></td><td><code>chat</code></td>
     <td>Which reasoning-echo field a chat upstream wants — <code>reasoning_content</code>,
         <code>reasoning</code>, or none at all</td></tr>
 </table>
 
-<p>A feature's <em>mode</em> is the endpoint mode it runs in, so the two policies never see the
-same request. This page documents both: the <a href="#scope-and-state">first</a> is a state
-machine that changes behaviour over time, the <a href="#reasoning-field">second</a> a
-three-value selection learned from upstream complaints.</p>
+<p>A feature's <em>mode</em> is the endpoint mode it runs in. Modes listed in
+<code>COMPAT_MULTI_FEATURE_MODES</code> (currently <code>anthropic</code> only) may register
+several features that <em>do</em> inspect the same request — they are dispatched in registry
+order (<code>context_management</code> first, then <code>late_tool_blocks</code>); any other
+duplicate mode still warns at startup. This page documents all three: two
+<a href="#scope-and-state">strip-state features</a> that change behaviour over time, and a
+<a href="#reasoning-field">three-value selection</a> learned from upstream complaints.</p>
 
 <div class="note">
 <strong>Scope.</strong> Each feature declares the endpoint mode it runs in and runs in no
-other: <code>context_management</code> is <code>anthropic</code>-mode only,
-<code>reasoning_field</code> is <code>chat</code>-mode only, and response mode runs neither.
-<code>count_tokens</code> requests are excluded, and so are compatibility retries themselves.
-See <a href="provider-modes.html#compat-retry">provider-modes.html</a>.
+other: <code>context_management</code> and <code>late_tool_blocks</code> are
+<code>anthropic</code>-mode only, <code>reasoning_field</code> is <code>chat</code>-mode only,
+and response mode runs none. <code>count_tokens</code> requests are excluded, and so are
+compatibility retries themselves. See <a href="provider-modes.html#compat-retry">provider-modes.html</a>.
 </div>
 
 <h2 id="constants">Policy constants</h2>
@@ -60,8 +67,9 @@ top of the compatibility learner module, <code>src/claude_retry_proxy/compat.py<
 <tr><td><code>COMPAT_DELISTING_SUCCESSES</code></td><td class="num">2</td>
     <td>Consecutive probe successes required to delist</td></tr>
 <tr><td><code>COMPAT_MAX_RETRIES_PER_REQUEST</code></td><td class="num">1</td>
-    <td>Compatibility retries per client request for <code>context_management</code>. The budget
-        is per-feature: <code>reasoning_field</code> declares 2 — its rescue may re-roll up to
+    <td>Compatibility retries per client request for the strip-state features
+        (<code>context_management</code>, <code>late_tool_blocks</code>). The budget is
+        per-feature: <code>reasoning_field</code> declares 2 — its rescue may re-roll up to
         two further candidates after attempt 1</td></tr>
 <tr><td><code>COMPAT_FAILED_CONFIRMATION_SUPPRESSION</code></td><td class="num">3</td>
     <td>Failed confirmations before the key is suppressed</td></tr>
@@ -84,10 +92,11 @@ request from the config snapshot — see
 
 <p>The registry itself is <code>COMPAT_FEATURES</code>, a name → descriptor mapping; each
 descriptor carries its mode, its presence test, its complaint matcher, its learning policy, its
-entry field set and its retry budget. Only <code>context_management</code> holds a
-<strong>retry lock</strong>, and it lives on the state object rather than on the descriptor: the
-reasoning rescue is lock-free by design, so there is nothing for it to serialize (see
-<a href="#reasoning-rescue">the rescue</a>). <code>COMPAT_FEATURE</code>
+entry field set, its retry budget, and — for the strip-state features — a strip mutator. The two
+anthropic strip-state features (<code>context_management</code>, <code>late_tool_blocks</code>)
+share a <strong>retry lock</strong>, and it lives on the state object rather than on a
+descriptor: the reasoning rescue is lock-free by design, so there is nothing for it to serialize
+(see <a href="#reasoning-rescue">the rescue</a>). <code>COMPAT_FEATURE</code>
 remains as the <code>"context_management"</code> name constant, and
 <code>COMPAT_SCHEMA_VERSION</code> is <code>1</code>.</p>
 
@@ -102,9 +111,9 @@ different capabilities.</p>
 (<code>_state</code> in <code>compat.py</code>): its <code>entries</code> dict holds the keyed
 entries, its <code>reasoning_credit</code> dict the per-key in-memory credit, and its
 <code>lock</code> serializes access and persistence. The learner functions take the state by
-default parameter (<code>state=_state</code>), so tests can inject a fresh instance. Only
-<code>context_management</code> holds a <strong>retry lock</strong>, and it lives on the state
-object (<code>_CompatState.retry_lock</code>) rather than on its descriptor or a module global;
+default parameter (<code>state=_state</code>), so tests can inject a fresh instance. The two
+anthropic strip-state features share a <strong>retry lock</strong>, which lives on the state
+object (<code>_CompatState.retry_lock</code>) rather than on a descriptor or a module global;
 the forward path in <code>forwarder.py</code> reaches the lock through its own
 import of <code>_compat_retry_lock</code>; <code>server.py</code> keeps the module-level aliases
 <code>_compat_state_lock</code> / <code>_compat_retry_lock</code> importable for the tests that
@@ -113,10 +122,12 @@ across the unstripped probe's upstream HTTP call. The <code>reasoning_field</cod
 <strong>no</strong> lock at all: it shares no counter, persists nothing and takes no key, so
 concurrent complainers each run their own rescue rather than one denying the others.</p>
 
-<h3 id="context-management-states">The <code>context_management</code> states</h3>
+<h3 id="context-management-states">The strip-state features' states</h3>
 
-<p>This feature has exactly <strong>two</strong> states. The vocabulary is per-descriptor, so it
-says nothing about <a href="#reasoning-field">the other feature's</a>:</p>
+<p>Both anthropic strip-state features (<code>context_management</code> and
+<code>late_tool_blocks</code>) share this two-state machine. The vocabulary is per-descriptor
+(each key names one feature), so it says nothing about the <a href="#reasoning-field">reasoning
+selection's</a>:</p>
 
 <table>
 <tr><th>State</th><th>Meaning</th></tr>
@@ -203,13 +214,15 @@ forever: 32 → 64 → 128 → … → 4096, after which probes become rare enou
 practice.</p>
 
 <div class="note">
-<strong>What counts as a "matching 400".</strong> The proxy recognises two specific shapes, and
-deliberately not a general one. One is a message-form match anchored so the feature token must
-appear at the start of the message or immediately after <code>": "</code> or <code>"] "</code> —
-which means a dotted path such as <code>tools.0.context_management</code> never matches. The
-other is a structured validation error whose location ends at the feature at top level, and is
-not a nested path. A <code>400</code> that does not match is treated as a client error and is
-not learned from.
+<strong>What counts as a "matching 400" for <code>context_management</code>.</strong> This feature
+recognises two specific shapes, and deliberately not a general one. One is a message-form match
+anchored so the feature token must appear at the start of the message or immediately after
+<code>": "</code> or <code>"] "</code> — which means a dotted path such as
+<code>tools.0.context_management</code> never matches. The other is a structured validation error
+whose location ends at the feature at top level, and is not a nested path. A <code>400</code>
+that does not match is treated as a client error and is not learned from. The
+<a href="#late-tool-blocks"><code>late_tool_blocks</code></a> matcher is the deliberate opposite —
+general, minus these two shapes.
 <p>Upstream error text is only ever <em>matched</em> against these patterns — it is never copied
 into state keys, strip logic, or trace events.</p>
 </div>
@@ -235,6 +248,56 @@ probed.</p>
 <p>The effect is a slow retry: a provider that cannot be reasoned about is dropped from active
 probing, then quietly re-examined after enough traffic has passed. The 32-request reset is
 counted per key, so a rarely-used model re-enters discovery very slowly.</p>
+
+<h2 id="late-tool-blocks">The <code>late_tool_blocks</code> feature</h2>
+
+<p>Claude Code emits <em>content blocks</em> of type <code>tool_addition</code> or
+<code>tool_removal</code> inside mid-conversation <code>role: "system"</code> messages when MCP
+tools appear or disappear mid-session. A strict Anthropic-compatible gateway that does not
+implement the beta rejects the whole body with a <strong>400</strong> that carries no field-level
+detail — the observed qwen (DashScope) body is
+<code>{"code": "InvalidParameter", "message": "Request body format invalid"}</code> — and because
+the block stays in the session history, every later request in that session fails.</p>
+
+<p><strong>Stripping is safe.</strong> The blocks are <em>announcements</em>, not definitions: the
+same tool rides in the top-level <code>tools</code> array (with <code>defer_loading: true</code>),
+so removing them preserves tool availability. The accompanying <code>text</code> block ("The
+following tools just became available…") is kept, so the signal still reaches the model. The
+stripped body was measured returning <strong>200</strong> where the unstripped body returned
+400.</p>
+
+<p><strong>The matcher is deliberately general.</strong> Because the observed rejection has no
+field detail, this feature matches <em>any</em> status-<code>400</code> whose body parses to a
+JSON object — <strong>except</strong> the two <code>context_management</code> shapes, which that
+feature owns. Learning is guarded downstream, not by the matcher: a match earns one stripped
+retry, and nothing is learned unless that retry succeeds (the shared confirmation guard). A
+request carrying already-learned features is likewise stripped pre-emptively from then on, so the
+broad matcher costs at most one extra upstream attempt per unrelated 400, and only until the
+feature is learned or suppressed.</p>
+
+<p><strong>The strip rule.</strong> Every <code>tool_addition</code> / <code>tool_removal</code>
+block is removed from every message's content list, in any role (not only <code>system</code>).
+A message whose content is left empty by the removal is <em>dropped</em> — the announcement
+carried nothing else — never replaced with an empty content list or an empty text block. The
+top-level <code>tools</code> array and all other block types (<code>text</code>,
+<code>thinking</code>, <code>tool_use</code>, …) are untouched. Both block types
+(<code>tool_addition</code> and <code>tool_removal</code>) share one learned entry per
+provider-model pair: a provider that rejects one is assumed to reject the other, which is the
+conservative reading.</p>
+
+<div class="note">
+<strong>Both anthropic strip-state features present, neither yet learned.</strong> When a single
+request carries <em>both</em> <code>context_management</code> and a tool-announcement block, and
+the vendor rejects both, the one-feature confirmation retry still carries the sibling feature and
+returns 400, so neither learns from that request (and the key is suppressed after failed
+confirmations). This is a deliberate limitation: stripping the unlearned sibling too and
+succeeding could attribute the 2xx to the wrong feature and falsely "learn" one the vendor
+actually supports. The recovery is to send a request carrying only one of the two, so they learn
+on successive requests. When <em>one</em> is already learned, the other is discovered normally on
+a later request. Status <code>400</code> only: a vendor that reported the same condition as a
+typed <code>422</code> (one deepseek deployment does) is out of scope until a live 422 is
+observed.
+</div>
 
 <h2 id="reasoning-field">The <code>reasoning_field</code> feature</h2>
 
@@ -443,7 +506,8 @@ file.</p>
         in-memory key is derived from the entry's <em>own</em> envelope, so a file whose key
         disagrees with its body cannot be loaded under the wrong one</td></tr>
 <tr><td><code>state</code>, <code>threshold</code>, <code>strip_counter</code>, <code>probation_successes</code></td>
-    <td><strong><code>context_management</code> only.</strong> Its state vocabulary
+    <td><strong>The two strip-state features</strong> (<code>context_management</code>,
+        <code>late_tool_blocks</code>). Each key's state vocabulary
         (<code>unsupported</code> or <code>probation</code>), the current strip threshold, and
         its progress counters</td></tr>
 <tr><td><code>selection</code></td>
@@ -476,17 +540,18 @@ state and a warning. It does not refuse to start.</p>
 
 <h2 id="events">Trace events</h2>
 
-<p>All eleven events below are emitted by the learner. They are metadata-only: none carries
-request or response content. The strip, probe and suppression events belong to
-<code>context_management</code> alone; the switch and delist events belong to
-<code>reasoning_field</code>. This table is learner-only: the rescue's own
+<p>The events below are emitted by the learner. They are metadata-only: none carries request or
+response content, and every learner event carries the <code>feature</code> it pertains to. The
+strip, probe and suppression events belong to the two anthropic strip-state features
+(<code>context_management</code>, <code>late_tool_blocks</code>); the switch and delist events
+belong to <code>reasoning_field</code>. This table is learner-only: the rescue's own
 <code>reasoning_rescue</code> event is emitted by the server and is catalogued in
 <a href="trace-log.html">trace-log.html</a>.</p>
 
 <table>
 <tr><th>Event</th><th>Fires when</th></tr>
 <tr><td><code>compatibility_learned</code></td><td>a new entry is created — for either feature (the <code>reasoning_field</code> shape carries the learned <code>selection</code>)</td></tr>
-<tr><td><code>compatibility_field_stripped</code></td><td>the feature was removed from an outbound request</td></tr>
+<tr><td><code>compatibility_field_stripped</code></td><td>the feature element was removed from an outbound request — a top-level field for <code>context_management</code>, announcement blocks for <code>late_tool_blocks</code></td></tr>
 <tr><td><code>compatibility_probe_started</code></td><td>a probe was scheduled and the lock acquired</td></tr>
 <tr><td><code>compatibility_probe_succeeded</code></td><td>a probe returned 2xx; carries <code>probation_successes</code></td></tr>
 <tr><td><code>compatibility_delisted</code></td><td>an entry was removed — the final required probe success, or a <code>reasoning_field</code> credit-driven switch whose next candidate is <code>none</code></td></tr>
@@ -501,6 +566,6 @@ request or response content. The strip, probe and suppression events belong to
 <p>The full trace schema, including the fields common to every entry, is in
 <a href="trace-log.html">trace-log.html</a>.</p>
 
-<footer>Last updated: 2026-11-16</footer>
+<footer>Last updated: 2026-11-29</footer>
 </body>
 </html>

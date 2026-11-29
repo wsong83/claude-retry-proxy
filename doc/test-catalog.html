@@ -10,7 +10,7 @@
 
 <h1>Test Catalog<span class="sub">Suite layout, harness isolation, and testing patterns</span></h1>
 
-<p><strong>Last updated:</strong> 2026-11-16</p>
+<p><strong>Last updated:</strong> 2026-11-29</p>
 
 <p>The suite is a set of per-area modules merged by a single aggregator. It runs against
 <em>real</em> proxy processes and <em>real</em> mock upstream servers over loopback sockets —
@@ -146,7 +146,7 @@ not carried — recount on demand with the command above, or read the aggregator
 <tr><th>Module</th><th>Covers</th></tr>
 <tr><td><code>test_compat.py</code></td>
     <td>The compatibility learner's <code>_CompatState</code> persistence layer
-        (kept module; chains the four sub-module <code>ALL_TESTS</code> lists).
+        (kept module; chains the five sub-module <code>ALL_TESTS</code> lists).
         See <a href="compatibility.html">compatibility.html</a>.</td></tr>
 <tr><td><code>test_compat_cm.py</code></td>
     <td>The compatibility learner's <code>context_management</code> live loop —
@@ -160,6 +160,10 @@ not carried — recount on demand with the command above, or read the aggregator
 <tr><td><code>test_compat_reasoning.py</code></td>
     <td>The compatibility learner's <code>reasoning_field</code> credit learner —
         walk, rescue, admin carry</td></tr>
+<tr><td><code>test_compat_late_tools.py</code></td>
+    <td>The compatibility learner's <code>late_tool_blocks</code> feature —
+        mid-conversation tool-announcement block presence and strip, the deliberately-generic
+        400 matcher, and the learn / probe / delist flow through a live proxy</td></tr>
 <tr><td><code>_compat_support.py</code></td>
     <td>Not a test module. Shared compatibility-learning fixtures and constants,
         moved byte-verbatim from <code>test_compat.py</code></td></tr>
@@ -714,7 +718,7 @@ EOF</code></pre>
 </ul>
 <h3 id="cat-7">Category 7 — Compatibility Learner</h3>
 
-<p><strong>Scope:</strong> Both learner features — the <code>context_management</code> probe ladder, probation, suppression, and its persistence file, and the <code>reasoning_field</code> credit rule (saturate, drain, edge-switch) with its lock-free rescue.</p>
+<p><strong>Scope:</strong> Three learner features — the two anthropic strip-state features (<code>context_management</code> and <code>late_tool_blocks</code>: the probe ladder, probation, suppression, the persistence file, and the deliberately-generic 400 matcher), and the <code>reasoning_field</code> credit rule (saturate, drain, edge-switch) with its lock-free rescue.</p>
 
 <h4><code>tests/test_compat.py</code> — the _CompatState persistence layer</h4>
 <ul>
@@ -786,6 +790,18 @@ EOF</code></pre>
 <li><code>test_reasoning_rescue_events_and_merge</code> (added 2026-10-22): The rescue's trace and merge contract — one <code>reasoning_rescue</code> event per pass with the documented key set <em>exactly</em> (the data-exposure invariant pinned as a contract; the set gained <code>effective_field</code> 2026-10-23); on exhaustion the client receives attempt 1's original error (status and shape); a 429/503 on a rescue pass stops the rescue and serves attempt 1's error; the entry's <code>retries</code> still counts 429/503 retries only.</li>
 <li><code>test_reasoning_rescue_repairs_forwarded_body</code> (added 2026-10-23): The repair contract on the wire — a rescue pass's <em>forwarded body</em> carries the injected field on every assistant message (the real reasoning where available, <code>""</code> otherwise), for both a real field candidate and a <code>"none"</code> candidate.</li>
 <li><code>test_reasoning_switch_params_carried_across_admin</code> (added 2026-10-22): A non-default <code>reasoning_field_switch</code> in the fixture's <code>models.json</code> survives both admin paths — <code>/admin/api/switch</code> and <code>/admin/api/reload</code> keep the effective policy, observable through drain/threshold behaviour — and a reload whose <code>reasoning_field_switch</code> is structurally invalid is refused with a 400 and installs nothing.</li>
+</ul>
+<h4><code>tests/test_compat_late_tools.py</code> — late_tool_blocks feature</h4>
+<ul>
+<li><code>test_late_tool_presence_detection</code>: <code>_late_tool_blocks_present</code> — true for <code>tool_addition</code> or <code>tool_removal</code> in any message role; false for a text-only announcement, string/non-list content, a non-dict body, and a missing <code>messages</code> key.</li>
+<li><code>test_late_tool_complaint_match</code>: the generic-400 matcher accepts the observed DashScope body, rejects the two <code>context_management</code> shapes (message form and structured), status 500/422, an unparseable or empty body, and a body past the nesting limit.</li>
+<li><code>test_late_tool_strip_body</code>: <code>_late_tool_blocks_strip</code> removes both block types and returns the count, keeps the text block and the top-level <code>tools</code> array, drops a message emptied by the removal, preserves <code>thinking</code>/<code>tool_use</code>, and is total on a malformed <code>messages</code> value.</li>
+<li><code>test_late_tool_learn_on_400_stripped_2xx</code>: a generic-400 rejection followed by a 2xx stripped retry learns <code>late_tool_blocks</code>; the next request is stripped pre-emptively (1 upstream call, no announcement block).</li>
+<li><code>test_late_tool_cm_body_routes_to_cm</code>: a body carrying both <code>context_management</code> and a block, when the upstream rejects only <code>context_management</code>, learns that feature (registry-order / single-retry routing; the responder deliberately tolerates the block).</li>
+<li><code>test_late_tool_unconfirmed_400_learns_nothing</code>: a responder that 400s even the stripped retry yields <code>compatibility_rejection_detected</code> but nothing learned — the generic matcher matches; only the confirmation guard withholds learning.</li>
+<li><code>test_late_tool_probe_rejected_strips_retry</code>: after learning, 31 strips then an unstripped probe that is rejected doubles the threshold and serves the client a single stripped retry.</li>
+<li><code>test_late_tool_probe_and_delist</code>: the probation-then-delist cycle for the new feature (a successful probe enters probation; two successes delist it).</li>
+<li><code>test_late_tool_learns_with_learned_cm</code>: the multi-feature regression — with <code>context_management</code> already learned and stripped, an unlearned block riding along is still discovered and learned (the strip decision must fall through to discovery).</li>
 </ul>
 
 
@@ -1399,6 +1415,6 @@ counted.</p>
       that the full suite passes with a live proxy running.</li>
 </ol>
 
-<footer>Last updated: 2026-11-17</footer>
+<footer>Last updated: 2026-11-29</footer>
 </body>
 </html>

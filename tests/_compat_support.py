@@ -277,6 +277,89 @@ def _cm_count(requests):
     return n
 
 
+# The exact generic body qwen's gateway returns for every rejected shape.
+LATE_TOOL_GENERIC_400 = json.dumps({
+    "request_id": "req_defer", "code": "InvalidParameter",
+    "message": "Request body format invalid",
+}).encode()
+
+
+def _late_tool_request(model="sonnet", with_addition=True,
+                       with_removal=False, include_cm=False, text="hello"):
+    """An anthropic-mode client body carrying the client's mid-conversation
+    tool-announcement message: role "system", a text block, and the
+    Anthropic-only announcement blocks. The tool definition also rides in the
+    top-level `tools` array (defer_loading), exactly as Claude Code sends it.
+    """
+    content = [{"type": "text",
+                "text": "The following tools just became available and are "
+                        "ready to use:\nmcp__x__y"}]
+    if with_addition:
+        content.append({"type": "tool_addition", "tool": {
+            "type": "tool_definition",
+            "definition": {"name": "mcp__x__y",
+                           "input_schema": {"type": "object"}}}})
+    if with_removal:
+        content.append({"type": "tool_removal", "tool": {
+            "type": "tool_reference", "name": "mcp__x__z"}})
+    body = {
+        "model": model,
+        "max_tokens": 16,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": text}]},
+            {"role": "system", "content": content},
+        ],
+        "tools": [{"name": "mcp__x__y", "input_schema": {"type": "object"},
+                   "defer_loading": True}],
+    }
+    if include_cm:
+        body["context_management"] = CM_VALUE
+    return body
+
+
+def _body_has_late_tool_blocks(body):
+    """True when a parsed body carries a tool_addition/tool_removal block."""
+    try:
+        for msg in body.get("messages", []):
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if (isinstance(block, dict)
+                        and block.get("type") in ("tool_addition",
+                                                  "tool_removal")):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _late_tool_count(requests):
+    """Recorded upstream requests whose body carried an announcement block."""
+    n = 0
+    for r in requests:
+        try:
+            if _body_has_late_tool_blocks(json.loads(r["body"])):
+                n += 1
+        except Exception:
+            pass
+    return n
+
+
+def _reject_unstripped_late_tool_responder():
+    """400 generic when an announcement block is present, 2xx otherwise.
+    Drives both discovery (unstripped 400) and the stripped retry."""
+    def responder(info):
+        try:
+            body = json.loads(info["body"])
+        except Exception:
+            body = {}
+        if _body_has_late_tool_blocks(body):
+            return 400, "application/json", LATE_TOOL_GENERIC_400
+        return _ok_response(info)
+    return responder
+
+
 def _compat_trace_events(trace_file, name=None, prefix="compatibility_"):
     """Trace events whose name starts with `prefix`, optionally one exact name.
 
@@ -325,8 +408,14 @@ def _start_compat_proxy(responders, state_path, tiers=None, vendors=None,
                              reasoning_field_switch=reasoning_field_switch)
 
 
-def _bootstrap_learned_state(model="claude-sonnet-5", state="unsupported"):
-    """Start a throwaway proxy and learn context_management-unsupported.
+def _bootstrap_learned_state(model="claude-sonnet-5", state="unsupported",
+                             request_fn=_cm_request,
+                             responder_fn=_reject_unstripped_responder):
+    """Start a throwaway proxy and learn a feature-unsupported entry.
+
+    `request_fn` builds the client body and `responder_fn` builds the upstream
+    responder; the defaults bootstrap context_management, and the late-tool
+    tests pass `_late_tool_request` / `_reject_unstripped_late_tool_responder`.
 
     Returns (state_dir, state_path). The proxy is stopped before returning;
     the caller owns state_dir cleanup. This bootstraps a state file in the
@@ -335,7 +424,7 @@ def _bootstrap_learned_state(model="claude-sonnet-5", state="unsupported"):
     """
     state_dir, state_path = _make_state_dir()
     tiers = _mode_tiers(model=model)
-    responders = {"p": _reject_unstripped_responder()}
+    responders = {"p": responder_fn()}
     temp_dir, proxy_port, proc, mock_servers, trace_file, cleanup = \
         _start_compat_proxy(responders, state_path, tiers=tiers)
     if proc is None:
@@ -343,7 +432,7 @@ def _bootstrap_learned_state(model="claude-sonnet-5", state="unsupported"):
         fail("bootstrap proxy failed to start")
         return state_dir, state_path
     try:
-        status, _ = _send(proxy_port, _cm_request())
+        status, _ = _send(proxy_port, request_fn())
         if status != 200:
             fail("bootstrap learning request returned %s" % status)
     finally:
@@ -352,15 +441,16 @@ def _bootstrap_learned_state(model="claude-sonnet-5", state="unsupported"):
 
 
 def _mutate_entry(state_path, mutate, expect_count=1):
-    """Apply mutate(entry_dict) to every entry whose feature is
-    context_management; write the file back in place."""
+    """Apply mutate(entry_dict) to every context_management entry; write the
+    file back in place."""
     state = _read_state_file(state_path)
     if state is None:
         fail("cannot read bootstrapped state file at %s" % state_path)
         return
     touched = 0
     for entry in _entry_values(_entries(state)):
-        if isinstance(entry, dict) and entry.get("feature") == "context_management":
+        if (isinstance(entry, dict)
+                and entry.get("feature") == "context_management"):
             mutate(entry)
             touched += 1
     if touched != expect_count:
@@ -369,19 +459,29 @@ def _mutate_entry(state_path, mutate, expect_count=1):
     _write_state_file(state_path, state)
 
 
-def _walk_strips(port, mock, n):
+def _walk_strips(port, mock, n, request_fn=_cm_request, count_fn=_cm_count,
+                 label=None):
     """Send n matching requests, asserting each is stripped (exactly one
-    upstream call whose body lacks context_management).
+    upstream call whose body lacks the feature's element).
+
+    `request_fn` builds the client body and `count_fn` counts recorded
+    upstream requests still carrying the feature element; the defaults walk
+    context_management, and the late-tool tests pass
+    `request_fn=_late_tool_request, count_fn=_late_tool_count`. `label` names
+    the element in a failure message and defaults to a name derived from
+    `count_fn` ("cm" for the context_management counter).
 
     Strip counters are in-memory-only (reset to zero on state-file load), so
     threshold tests reach the probe by walking the counter in memory.
     """
+    if label is None:
+        label = "cm" if count_fn is _cm_count else count_fn.__name__
     for i in range(n):
         before = len(mock["requests"])
-        status, _ = _send(port, _cm_request())
+        status, _ = _send(port, request_fn())
         reqs = mock["requests"][before:]
-        if status != 200 or len(reqs) != 1 or _cm_count(reqs) != 0:
-            fail("stripped request %d unexpected (%s, %d calls, %d with cm)"
-                 % (i + 1, status, len(reqs), _cm_count(reqs)))
+        if status != 200 or len(reqs) != 1 or count_fn(reqs) != 0:
+            fail("stripped request %d unexpected (%s, %d calls, %d with %s)"
+                 % (i + 1, status, len(reqs), count_fn(reqs), label))
             return False
     return True

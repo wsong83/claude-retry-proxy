@@ -22,17 +22,17 @@ import time
 
 from urllib.parse import urlparse
 
-from .compat import (COMPAT_FEATURE, COMPAT_FEATURES,
-                     COMPAT_MAX_RETRIES_PER_REQUEST,
+from .compat import (COMPAT_FEATURES,
                      COMPAT_REASONING_SELECTIONS,
                      _compat_get, _compat_key, _compat_learn,
                      _compat_merge_retries, _compat_note_suppressed_request,
                      _compat_probe_inconclusive, _compat_probe_rejected,
                      _compat_probe_success, _compat_record_failed_confirmation,
-                     _compat_record_strip, _compat_rejection_match,
+                     _compat_record_strip,
                      _compat_reset_strip_counter, _compat_retry_lock,
                      _compat_stripped_body, _compat_suppressed,
-                     _feature_for_mode, _reasoning_advance_selection,
+                     _feature_for_mode, _features_for_mode,
+                     _reasoning_advance_selection,
                      _reasoning_credit_on_2xx, _reasoning_credit_on_complaint,
                      _reasoning_entry_selection, _reasoning_next_candidate)
 from .config import reasoning_roundtrip_models, reasoning_switch_params
@@ -200,30 +200,30 @@ def _read_capped(resp, max_bytes, request_id=None):
     return b"".join(chunks)
 
 
-def _compat_probe_outcome(result, key, request_id, tier, method, path,
-                          headers, body, handler, config, vendors, epoch,
-                          retry_original_id=None):
+def _compat_probe_outcome(result, key, descriptor, request_id, tier, method,
+                          path, headers, outbound_body, handler, config,
+                          vendors, epoch, retry_original_id=None):
     """Process an unstripped probe response under the state machine.
 
     2xx records a probation success (evidence recorded at status receipt;
-    mid-stream failures do not roll back). The same exact 400 doubles the
+    mid-stream failures do not roll back). A matched complaint doubles the
     threshold and returns the stripped retry result. Anything else is
-    inconclusive. The caller owns _compat_retry_lock. retry_original_id is
-    forwarded unchanged to the stripped retry, so the entry-time marker
-    decision (loop guard + nudge) survives the re-entry. epoch rides along
-    unchanged too, so a compat re-issue inside one client request stays on
-    one logical snapshot.
+    inconclusive. The caller owns _compat_retry_lock. The stripped retry is
+    derived from the OUTBOUND body — the bytes the probe actually sent — so
+    other learned features' strips are preserved and the strip applies to
+    the body that failed; the re-entry re-runs the transform pass.
+    retry_original_id and epoch ride along unchanged.
     """
     status = result[0]
     if 200 <= status < 300:
         _compat_probe_success(key, request_id, tier)
         return result
-    if status == 400 and _compat_rejection_match(status, result[2]):
+    if descriptor.complaint_match(status, result[2]):
         _compat_probe_rejected(key, request_id, tier)
-        stripped_body = _compat_stripped_body(body)
+        stripped_body = _compat_stripped_body(outbound_body, descriptor)
         if stripped_body is None:
             return result
-        for _attempt in range(COMPAT_MAX_RETRIES_PER_REQUEST):
+        for _attempt in range(descriptor.max_retries_per_request):
             retry_result = _forward_request_impl(
                 method, path, headers, stripped_body, handler, request_id,
                 config, vendors, epoch, suppress_compat=True,
@@ -615,8 +615,8 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
     # run the full body transform. On any failure fall back to the original
     # body and log a transform_failure trace event.
     rewritten_body = body
-    compat_decision = None  # None | ("strip", key) | ("probe", key)
-    compat_outbound_present = False
+    compat_decision = None  # None | ("strip", key, descriptor) | ("probe", key, descriptor)
+    compat_outbound_present = {}
     active_feature = _feature_for_mode(mode)
     reasoning_key = None
     reasoning_active = False
@@ -628,19 +628,31 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
     if body:
         try:
             body_json["model"] = actual_model
-            # Compatibility gate: Anthropic mode only, single learnable
-            # feature present at top level in the parsed body, never on
-            # compatibility retries, count_tokens excluded.
+            # Compatibility gate: Anthropic mode only, one decision per
+            # registered anthropic feature present in the parsed body, never
+            # on compatibility retries, count_tokens excluded. A learned
+            # feature is stripped pre-emptively; the single feature whose
+            # threshold is reached and whose proxy-wide retry lock is free
+            # becomes the probe owner and is sent unstripped (every other
+            # learned feature is still stripped). At most one probe decision
+            # per request.
             if (mode == "anthropic" and not _is_count_tokens
-                    and not suppress_compat and isinstance(body_json, dict)
-                    and COMPAT_FEATURE in body_json):
-                _ck = _compat_key(provider_name, mode, actual_model, COMPAT_FEATURE)
-                if _compat_get(_ck) is not None:
-                    reached = _compat_record_strip(_ck)
-                    if reached and _compat_retry_lock.acquire(blocking=False):
-                        # Probe owner: send the unstripped body. Counter
-                        # resets to 0 at probe start; strips concurrent with
-                        # an in-progress probe count toward the next threshold.
+                    and not suppress_compat and isinstance(body_json, dict)):
+                for _descriptor in _features_for_mode("anthropic"):
+                    _present = _descriptor.present(body_json)
+                    compat_outbound_present[_descriptor.name] = _present
+                    if not _present:
+                        continue
+                    _ck = _compat_key(provider_name, mode, actual_model,
+                                      _descriptor.name)
+                    if _compat_get(_ck) is None:
+                        continue
+                    _probing = (compat_decision is not None
+                                and compat_decision[0] == "probe")
+                    _reached = _compat_record_strip(_ck)
+                    if (_reached and not _probing
+                            and _compat_retry_lock.acquire(blocking=False)):
+                        # Probe owner: send this feature unstripped.
                         _compat_reset_strip_counter(_ck)
                         log_trace({
                             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -650,11 +662,11 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
                             "mode": mode,
                             "tier": tier,
                             "actual_model": actual_model,
-                            "feature": COMPAT_FEATURE,
+                            "feature": _descriptor.name,
                         })
-                        compat_decision = ("probe", _ck)
+                        compat_decision = ("probe", _ck, _descriptor)
                     else:
-                        body_json.pop(COMPAT_FEATURE, None)
+                        _descriptor.strip_body(body_json)
                         log_trace({
                             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                             "event": "compatibility_field_stripped",
@@ -663,15 +675,18 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
                             "mode": mode,
                             "tier": tier,
                             "actual_model": actual_model,
-                            "feature": COMPAT_FEATURE,
+                            "feature": _descriptor.name,
                         })
-                        compat_decision = ("strip", _ck)
+                        if not _probing:
+                            compat_decision = ("strip", _ck, _descriptor)
             # The active feature's presence test gates learning eligibility
-            # (reasoning_active) and the anthropic discovery below. None-safe:
-            # a mode with no registered feature is inert.
-            compat_outbound_present = (
-                active_feature is not None
-                and active_feature.present(body_json))
+            # (reasoning_active) in non-anthropic modes; anthropic mode builds
+            # the per-feature presence map in the gate above. None-safe: a
+            # mode with no registered feature is inert.
+            if mode != "anthropic":
+                compat_outbound_present = (
+                    active_feature is not None
+                    and active_feature.present(body_json))
             if mode == "chat":
                 # Gate-free selection: the rescue needs the sent selection even
                 # when the body carries no thinking block, so presence gates
@@ -742,6 +757,10 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
             })
             # The fallback forwards the untransformed client body, so this
             # request is learning-ineligible (no credit, no key use).
+            if compat_decision is not None and compat_decision[0] == "probe":
+                _compat_retry_lock.release()
+            compat_decision = None
+            compat_outbound_present = {}
             reasoning_active = False
             rewritten_body = body  # Keep original body if transform/parse fails
 
@@ -800,8 +819,9 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
                 tools_declared=tools_declared, key_name=key_name,
                 retry_original_id=retry_original_id)
             return _compat_probe_outcome(
-                result, compat_decision[1], request_id, tier, method, path,
-                headers, body, handler, config, vendors, epoch,
+                result, compat_decision[1], compat_decision[2], request_id,
+                tier, method, path, headers, rewritten_body, handler,
+                config, vendors, epoch,
                 retry_original_id=retry_original_id)
         finally:
             _compat_retry_lock.release()
@@ -814,9 +834,11 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
         max_attempts=1 if suppress_compat else None,
         retry_original_id=retry_original_id)
 
-    # Stripped request: upstream already saw the stripped body — return as-is.
-    if compat_decision is not None:
-        return result
+    # A strip decision does NOT short-circuit discovery: a second present-but-
+    # unlearned anthropic feature must still be discovered against this 400.
+    # The discovery loop below skips the just-stripped learned feature via
+    # its `_compat_get(key) is not None` guard; a probe decision already
+    # returned through the compat_owned block above.
 
     # Mode-scoped dispatch on the active feature. The suppress_compat clause
     # leads: every compatibility/rescue retry calls this function with the
@@ -852,63 +874,42 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
             actual_model, mode, method, path, headers, body, handler,
             config, vendors, epoch, retry_original_id=retry_original_id)
 
-    if not compat_outbound_present or active_feature.name != COMPAT_FEATURE:
-        # Presence gates the anthropic discovery below byte-identically, and a
-        # registered feature this dispatch does not handle stays inert, so a
-        # future third feature is never mis-routed into the paths below.
+    # The discovery loop below is anthropic-only. Response mode returned
+    # above (active_feature is None) and chat returns in the
+    # reasoning_field block, but this guard makes the inertness structural:
+    # compat_outbound_present is a per-feature dict only in anthropic mode
+    # and a bool elsewhere, so a future non-anthropic multi-feature mode
+    # must not reach the loop's .get() calls.
+    if mode != "anthropic":
         return result
 
-    # Discovery: the request carried the feature with no learned entry at
-    # send time. On a recognized exact 400, confirm with one stripped retry
-    # (single upstream attempt, same snapshot, suppress_compat=True).
-    if result[0] != 400:
-        return result
-    if not _compat_rejection_match(result[0], result[2]):
-        return result
-    key = _compat_key(provider_name, mode, actual_model, COMPAT_FEATURE)
-    log_trace({
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "event": "compatibility_rejection_detected",
-        "request_id": request_id,
-        "provider": provider_name,
-        "mode": mode,
-        "tier": tier,
-        "actual_model": actual_model,
-        "feature": COMPAT_FEATURE,
-    })
-    if _compat_suppressed(key):
-        _compat_note_suppressed_request(key)
+    # Discovery: a registered anthropic feature was present at send time on
+    # a key with no learned entry. On a recognized complaint, confirm with
+    # one stripped retry (single upstream attempt, same snapshot,
+    # suppress_compat=True) and learn only if it succeeds. A key with a
+    # learned entry is never rediscovered: its strip is already pre-emptive
+    # and a probe owns revalidation. At most one feature learns per request
+    # (one compatibility retry per request); registry order decides ties.
+    for descriptor in _features_for_mode("anthropic"):
+        if not compat_outbound_present.get(descriptor.name):
+            continue
+        key = _compat_key(provider_name, mode, actual_model, descriptor.name)
+        if _compat_get(key) is not None:
+            continue
+        if not descriptor.complaint_match(result[0], result[2]):
+            continue
         log_trace({
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "event": "compatibility_failed_confirmation_suppressed",
+            "event": "compatibility_rejection_detected",
             "request_id": request_id,
             "provider": provider_name,
             "mode": mode,
             "tier": tier,
             "actual_model": actual_model,
-            "feature": COMPAT_FEATURE,
+            "feature": descriptor.name,
         })
-        return result
-    if not _compat_retry_lock.acquire(blocking=False):
-        return result
-    try:
-        retry_result = None
-        stripped_body = _compat_stripped_body(body)
-        if stripped_body is not None:
-            for _attempt in range(COMPAT_MAX_RETRIES_PER_REQUEST):
-                retry_result = _forward_request_impl(
-                    method, path, headers, stripped_body, handler,
-                    request_id, config, vendors, epoch, suppress_compat=True,
-                    retry_original_id=retry_original_id)
-                break
-        if retry_result is None:
-            return result
-        retry_result = _compat_merge_retries(result, retry_result)
-        if 200 <= retry_result[0] < 300:
-            _compat_learn(key, request_id, tier)
-            return retry_result
-        _compat_record_failed_confirmation(key)
         if _compat_suppressed(key):
+            _compat_note_suppressed_request(key)
             log_trace({
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "event": "compatibility_failed_confirmation_suppressed",
@@ -917,11 +918,44 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
                 "mode": mode,
                 "tier": tier,
                 "actual_model": actual_model,
-                "feature": COMPAT_FEATURE,
+                "feature": descriptor.name,
             })
-        return result
-    finally:
-        _compat_retry_lock.release()
+            return result
+        if not _compat_retry_lock.acquire(blocking=False):
+            return result
+        try:
+            retry_result = None
+            stripped_body = _compat_stripped_body(rewritten_body, descriptor)
+            if stripped_body is not None:
+                for _attempt in range(descriptor.max_retries_per_request):
+                    retry_result = _forward_request_impl(
+                        method, path, headers, stripped_body, handler,
+                        request_id, config, vendors, epoch,
+                        suppress_compat=True,
+                        retry_original_id=retry_original_id)
+                    break
+            if retry_result is None:
+                return result
+            retry_result = _compat_merge_retries(result, retry_result)
+            if 200 <= retry_result[0] < 300:
+                _compat_learn(key, request_id, tier)
+                return retry_result
+            _compat_record_failed_confirmation(key)
+            if _compat_suppressed(key):
+                log_trace({
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "event": "compatibility_failed_confirmation_suppressed",
+                    "request_id": request_id,
+                    "provider": provider_name,
+                    "mode": mode,
+                    "tier": tier,
+                    "actual_model": actual_model,
+                    "feature": descriptor.name,
+                })
+            return result
+        finally:
+            _compat_retry_lock.release()
+    return result
 
 
 def _upstream_header_value(value):
