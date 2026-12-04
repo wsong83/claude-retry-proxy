@@ -959,35 +959,7 @@ def _setup_tier_routing_test(tiers_config, vendors, default_passphrase="test-pas
         # Use a factory function to properly capture requests_received per iteration
         requests_received = []
 
-        def make_handler(req_list):
-            class MockHandler(http.server.BaseHTTPRequestHandler):
-                def do_POST(self):
-                    content_len = int(self.headers.get("Content-Length", 0))
-                    body = self.rfile.read(content_len) if content_len > 0 else b"{}"
-                    api_key = self.headers.get("x-api-key", "")
-                    req_list.append({"body": body, "api_key": api_key,
-                                     "headers": _record_request_headers(self.headers)})
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    # Return the model name from the request
-                    try:
-                        req_data = json.loads(body)
-                        model = req_data.get("model", "unknown")
-                    except:
-                        model = "unknown"
-                    self.wfile.write(json.dumps({
-                        "id": "ok",
-                        "type": "message",
-                        "model": model,
-                        "content": [{"text": "response"}]
-                    }).encode())
-
-                def log_message(self, format, *args):
-                    pass
-            return MockHandler
-
-        MockHandler = make_handler(requests_received)
+        MockHandler = _mock_upstream_handler(requests_received)
         if caller_owns_ports:
             # The pre-binding family: the caller's own listener on this
             # port IS the upstream; this helper's bind is the redundant
@@ -1133,33 +1105,66 @@ def _bind_mock_server(handler_cls, preferred_port):
     return server
 
 
-def _start_mock_upstream(port, req_list):
-    """Start a mock upstream server recording requests into req_list."""
+def _echo_model_responder(info):
+    """Default canned response: 200 JSON echoing the request's model."""
+    try:
+        model = json.loads(info["body"]).get("model", "unknown")
+    except Exception:
+        model = "unknown"
+    body = json.dumps({
+        "id": "ok",
+        "type": "message",
+        "model": model,
+        "content": [{"text": "response"}]
+    }).encode()
+    return 200, "application/json", body
+
+
+def _mock_upstream_handler(req_list, responder=None, streamer=None):
+    """The one mock-upstream handler class for every harness server.
+
+    Exactly one of responder/streamer may be given; both None selects the
+    canned echo (`_echo_model_responder`). Every request is appended to
+    req_list with the unified info dict (path, body, api_key,
+    authorization, anthropic_beta, headers) and served over HTTP/1.0 —
+    the protocol all four predecessor builders used.
+    """
     class MockHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
         def do_POST(self):
             content_len = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_len) if content_len > 0 else b"{}"
-            api_key = self.headers.get("x-api-key", "")
-            req_list.append({"body": body, "api_key": api_key,
-                             "headers": _record_request_headers(self.headers)})
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            body = self.rfile.read(content_len) if content_len > 0 else b""
+            info = {
+                "path": self.path,
+                "body": body,
+                "api_key": self.headers.get("x-api-key", ""),
+                "authorization": self.headers.get("authorization", ""),
+                "anthropic_beta": self.headers.get("anthropic-beta", ""),
+                "headers": _record_request_headers(self.headers),
+            }
+            req_list.append(info)
+            if streamer is not None:
+                streamer(self, info)
+                return
+            if responder is None:
+                status, content_type, resp_body = _echo_model_responder(info)
+            else:
+                status, content_type, resp_body = responder(info)
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(resp_body)))
             self.end_headers()
-            try:
-                req_data = json.loads(body)
-                model = req_data.get("model", "unknown")
-            except Exception:
-                model = "unknown"
-            self.wfile.write(json.dumps({
-                "id": "ok",
-                "type": "message",
-                "model": model,
-                "content": [{"text": "response"}]
-            }).encode())
+            self.wfile.write(resp_body)
 
         def log_message(self, format, *args):
             pass
-    server = _bind_mock_server(MockHandler, port)
+    return MockHandler
+
+
+def _start_mock_upstream(port, req_list):
+    """Start a mock upstream server recording requests into req_list."""
+    server = _bind_mock_server(_mock_upstream_handler(req_list), port)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     time.sleep(0.1)
@@ -1175,29 +1180,11 @@ def _start_streaming_mock_upstream(port, req_list, handler_fn):
     a single shot), `handler_fn(handler, info)` drives the response itself: it
     sends the status/headers, flushes bytes incrementally, can block on events
     the test sets, and can hold the socket open. `info` carries
-    path/body/api_key/authorization/headers; every request is appended to
-    req_list. HTTP/1.0 with no Content-Length makes the response
+    path/body/api_key/authorization/anthropic_beta/headers; every request is
+    appended to req_list. HTTP/1.0 with no Content-Length makes the response
     close-delimited, so returning from handler_fn ends the stream.
     """
-    class MockHandler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"
-
-        def do_POST(self):
-            content_len = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_len) if content_len > 0 else b""
-            info = {
-                "path": self.path,
-                "body": body,
-                "api_key": self.headers.get("x-api-key", ""),
-                "authorization": self.headers.get("authorization", ""),
-                "headers": _record_request_headers(self.headers),
-            }
-            req_list.append(info)
-            handler_fn(self, info)
-
-        def log_message(self, format, *args):
-            pass
-    server = _bind_mock_server(MockHandler, port)
+    server = _bind_mock_server(_mock_upstream_handler(req_list, streamer=handler_fn), port)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     time.sleep(0.1)
@@ -1404,29 +1391,7 @@ def _start_mode_mock_upstream(port, req_list, responder):
     keys path, body, api_key, authorization. Every request (all retries
     included) is appended to req_list.
     """
-    class MockHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            content_len = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_len) if content_len > 0 else b""
-            info = {
-                "path": self.path,
-                "body": body,
-                "api_key": self.headers.get("x-api-key", ""),
-                "authorization": self.headers.get("authorization", ""),
-                "anthropic_beta": self.headers.get("anthropic-beta", ""),
-                "headers": _record_request_headers(self.headers),
-            }
-            req_list.append(info)
-            status, content_type, resp_body = responder(info)
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            self.wfile.write(resp_body)
-
-        def log_message(self, format, *args):
-            pass
-    server = _bind_mock_server(MockHandler, port)
+    server = _bind_mock_server(_mock_upstream_handler(req_list, responder=responder), port)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     time.sleep(0.1)
