@@ -4,11 +4,13 @@ Owns everything between "the client body has arrived" and "the upstream
 response is returned": the transport and policy helpers, the retry loop,
 and the compatibility and reasoning retries. The config-swap drain
 protocol lives in swap_drain.py (singleton `_drain`). Re-exported here:
-the drain singleton and its two retry-loop collaborators (swap_drain.py),
-the error-envelope builder (error_body.py), the nudge store
-(chat_nudge.py), the model projection (model_rewrite.py), the tier pair
-(tier_resolution.py). The parent module imports this one; this module
-never imports its parent.
+the upstream-prep trio (upstream_prep.py), _handle_response
+(response_handling.py), the drain singleton and its two retry-loop
+collaborators (swap_drain.py), the error-envelope builder (error_body.py),
+the nudge store (chat_nudge.py), the model projection (model_rewrite.py),
+the tier pair (tier_resolution.py), and the forward-path result contract
+ForwardResult (forward_result.py). The parent module imports this one;
+this module never imports its parent.
 """
 
 import httpx2
@@ -19,8 +21,6 @@ import re
 import sys
 import threading
 import time
-
-from urllib.parse import urlparse
 
 from .compat import (COMPAT_FEATURES,
                      COMPAT_REASONING_SELECTIONS,
@@ -36,7 +36,10 @@ from .compat import (COMPAT_FEATURES,
                      _reasoning_credit_on_2xx, _reasoning_credit_on_complaint,
                      _reasoning_entry_selection, _reasoning_next_candidate)
 from .config import reasoning_roundtrip_models, reasoning_switch_params
-from .keys import vendor_key_entries
+from .upstream_prep import (_resolve_extra_request_headers, parse_upstream,
+                           resolve_api_key)
+from .response_handling import _handle_response
+from .forward_result import ForwardResult
 from .model_rewrite import (_rewrite_json_response, _rewrite_sse_event)
 from .error_body import _error_body
 from .swap_drain import (_drain, _interruptible_sleep, _swap_abort_tuple)
@@ -47,9 +50,9 @@ from .chat_nudge import (_retry_nudge_arm, _retry_nudge_check,
                          _retry_nudge_messages_bytes, _retry_nudge_remember,
                          RETRY_NUDGE_TTL_SECONDS)
 from .sinks import increment_retried, log_trace
-from .transforms_chat import _anthropic_to_chat, _chat_to_anthropic
-from .transforms_common import _sanitize_body_tools, _transform_and_guard
-from .transforms_response import _anthropic_to_response, _response_to_anthropic
+from .transforms_chat import _anthropic_to_chat
+from .transforms_common import _sanitize_body_tools
+from .transforms_response import _anthropic_to_response
 
 
 # Client-disconnect errors: raised when the client closed the connection
@@ -82,54 +85,6 @@ ALLOWED_METHODS = {"POST", "OPTIONS"}
 FORWARD_HEADERS = {"authorization", "x-api-key", "content-type",
                    "anthropic-version", "accept", "anthropic-beta",
                    "user-agent"}
-
-
-# ---------------------------------------------------------------------------
-# Upstream URL parsing
-# ---------------------------------------------------------------------------
-
-def parse_upstream(url):
-    """Parse upstream URL into (host, port, use_ssl, path_prefix). Returns None on failure."""
-    if not url:
-        return None
-    try:
-        parsed = urlparse(url)
-        host = parsed.hostname
-        if not host:
-            return None
-        # urlparse defers the port check to attribute access, so an
-        # out-of-range or non-numeric port raises here rather than at the
-        # urlparse call; a malformed IPv6 authority raises out of urlparse.
-        port = parsed.port
-    except ValueError:
-        return None
-    if parsed.scheme == "https":
-        port = port or 443
-        use_ssl = True
-    elif parsed.scheme == "http":
-        port = port or 80
-        use_ssl = False
-    else:
-        return None
-    path_prefix = parsed.path.rstrip("/") if parsed.path else ""
-    return (host, port, use_ssl, path_prefix)
-
-
-def resolve_api_key(vendor, tier_config):
-    """Resolve the (payload, name) for a request against a tier config.
-
-    Exact-name match on a non-empty string tier_config["key"]; any other
-    selection (absent/None/""/non-string, or a non-dict tier_config) falls
-    back to the first entry. Total and pure.
-    """
-    entries = vendor_key_entries(vendor)
-    if isinstance(tier_config, dict):
-        selected = tier_config.get("key")
-        if isinstance(selected, str) and selected:
-            for name, payload in entries:
-                if name == selected:
-                    return (payload, name)
-    return (entries[0][1], entries[0][0])
 
 
 def compute_delay(attempt):
@@ -310,73 +265,6 @@ def _reasoning_rescue(result, selection, request_id, tier, provider_name,
     return _compat_merge_retries(rescue_result, result)
 
 
-def _resolve_extra_request_headers(headers, provider_name, config, request_id):
-    """Resolve outbound extra request headers for a provider from config rules.
-
-    Pure helper — no globals. Total: unexpected shapes (missing top-level key,
-    unknown/None provider, malformed rules, non-string fields, request_id None
-    with the token fallback) degrade to a skipped rule / {}; never raises.
-    Config validation is the strict gate; this is defense-in-depth, not a
-    second gate.
-
-    Inbound `from` names are matched case-insensitively over a plain dict
-    (both call sites pass plain dicts, so we compare k.lower() ourselves);
-    the first non-empty stripped value wins and the emitted value is the
-    stripped value. `fallback` is a literal string or the exact case-sensitive
-    token "request_id", which resolves to the `request_id` argument (None
-    yields nothing for that rule). Rules whose resolved value contains CR/LF
-    are skipped.
-    """
-    if not provider_name or not isinstance(config, dict):
-        return {}
-    extra = config.get("extra_request_headers")
-    if not isinstance(extra, dict):
-        return {}
-    rules = extra.get(provider_name)
-    if not isinstance(rules, list):
-        return {}
-    inbound = {}
-    for k, v in headers.items():
-        if isinstance(k, str):
-            lk = k.lower()
-            if lk not in inbound:
-                inbound[lk] = v
-    resolved = {}
-    for spec in rules:
-        if not isinstance(spec, dict):
-            continue
-        header = spec.get("header")
-        if not isinstance(header, str) or not header:
-            continue
-        value = None
-        from_list = spec.get("from")
-        if isinstance(from_list, list):
-            for name in from_list:
-                if not isinstance(name, str):
-                    continue
-                candidate = inbound.get(name.lower())
-                if candidate is None:
-                    continue
-                stripped = candidate.strip() if isinstance(candidate, str) else None
-                if stripped:
-                    value = stripped
-                    break
-        if value is None:
-            fallback = spec.get("fallback")
-            if isinstance(fallback, str):
-                if fallback == "request_id":
-                    if request_id is not None:
-                        value = request_id
-                elif fallback.strip():
-                    value = fallback.strip()
-        if value is None:
-            continue
-        if "\r" in value or "\n" in value:
-            continue
-        resolved[header] = value
-    return resolved
-
-
 # --- the client User-Agent on the request trace entry ------------------------
 # The proxy forwards the client's User-Agent upstream, so a UA-based edge
 # refusal (Cloudflare's `1010` browser-signature block) is only legible next to
@@ -389,6 +277,13 @@ CLIENT_USER_AGENT_TRUNCATION_MARKER = "[proxy: user-agent truncated]"
 
 TRACE_MODEL_MAX_CHARS = 512
 TRACE_MODEL_TRUNCATION_MARKER = "[proxy: model truncated]"
+
+
+def _cap_text(value, cap, marker):
+    """Head-keep truncation with a visible marker, single-sourced."""
+    if len(value) <= cap:
+        return value
+    return value[:cap - len(marker)] + marker
 
 
 def _client_user_agent(headers):
@@ -427,10 +322,8 @@ def _client_user_agent(headers):
     value = values[-1] if values else None
     if not value:
         return None
-    if len(value) <= CLIENT_USER_AGENT_MAX_CHARS:
-        return value
-    keep = CLIENT_USER_AGENT_MAX_CHARS - len(CLIENT_USER_AGENT_TRUNCATION_MARKER)
-    return value[:keep] + CLIENT_USER_AGENT_TRUNCATION_MARKER
+    return _cap_text(value, CLIENT_USER_AGENT_MAX_CHARS,
+                     CLIENT_USER_AGENT_TRUNCATION_MARKER)
 
 
 def _trace_model(actual_model, model):
@@ -444,10 +337,31 @@ def _trace_model(actual_model, model):
     raw input, this bounds its at-rest record.
     """
     value = actual_model or model or "unknown"
-    if len(value) <= TRACE_MODEL_MAX_CHARS:
-        return value
-    keep = TRACE_MODEL_MAX_CHARS - len(TRACE_MODEL_TRUNCATION_MARKER)
-    return value[:keep] + TRACE_MODEL_TRUNCATION_MARKER
+    return _cap_text(value, TRACE_MODEL_MAX_CHARS,
+                     TRACE_MODEL_TRUNCATION_MARKER)
+
+
+def _reject(status, err_type, code, message, request_id,
+            tier="unknown", provider=None, actual_model=None):
+    """One rejection shape, single-sourced: the early-return tuple."""
+    return ForwardResult(status, {}, _error_body(err_type, code, message,
+                                                 request_id), 0, 0, 0, tier, provider,
+                         actual_model)
+
+
+def _log_suppressed_confirmation(request_id, tier, provider_name, mode,
+                                 actual_model, feature_name):
+    """The suppression event shared by the two confirmation-suppressed sites."""
+    log_trace({
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "event": "compatibility_failed_confirmation_suppressed",
+        "request_id": request_id,
+        "provider": provider_name,
+        "mode": mode,
+        "tier": tier,
+        "actual_model": actual_model,
+        "feature": feature_name,
+    })
 
 
 def _forward_request_impl(method, path, headers, body, handler, request_id,
@@ -482,19 +396,16 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
     top-level forward_request call) resolves at that gate.
     """
     if method not in ALLOWED_METHODS:
-        return 400, {}, _error_body("invalid_request_error", "method_not_allowed",
-                                    "Method not allowed", request_id), \
-            0, 0, 0, "unknown", None, None
+        return _reject(400, "invalid_request_error", "method_not_allowed",
+                       "Method not allowed", request_id)
 
     if not ALLOWED_PATH_RE.match(path):
-        return 400, {}, _error_body("invalid_request_error", "path_not_allowed",
-                                    "Path not allowed", request_id), \
-            0, 0, 0, "unknown", None, None
+        return _reject(400, "invalid_request_error", "path_not_allowed",
+                       "Path not allowed", request_id)
 
     if body and len(body) > SETTINGS.max_body_size:
-        return 413, {}, _error_body("request_too_large", "payload_too_large",
-                                    "Payload too large", request_id), \
-            0, 0, 0, "unknown", None, None
+        return _reject(413, "request_too_large", "payload_too_large",
+                       "Payload too large", request_id)
 
     # Resolve tier from model name
     model_name, body_error = extract_model(body)
@@ -505,9 +416,8 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
             message = "Request body must be a JSON object"
         else:  # "invalid_json"
             message = "Request body is not valid JSON"
-        return 400, {}, _error_body("invalid_request_error", body_error,
-                                    message, request_id), \
-            0, 0, 0, "unknown", None, None
+        return _reject(400, "invalid_request_error", body_error,
+                       message, request_id)
     tier = resolve_tier(model_name, config)
 
     if tier == "unknown":
@@ -516,9 +426,8 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
         valid_tiers = [t for t in ("haiku", "sonnet", "opus") if t in config.get("tiers", {})]
         err_msg = "Unrecognized model: {}. Valid tiers: {}".format(
             model_name, ", ".join(valid_tiers))
-        return 400, {}, _error_body("invalid_request_error", "unrecognized_model",
-                                    err_msg, request_id), \
-            0, 0, 0, "unknown", None, None
+        return _reject(400, "invalid_request_error", "unrecognized_model",
+                       err_msg, request_id)
 
     # Look up provider and upstream info
     tier_config = config["tiers"][tier]
@@ -532,19 +441,17 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
         # Degenerate resolution (defense-in-depth behind the load gate — e.g.
         # a string-form "key": "" vendor): fail clearly rather than emitting
         # an empty/x-api-key: None header upstream.
-        return 500, {}, _error_body(
-            "api_error", "invalid_provider_key",
-            "Provider '{}' has no usable API key configured".format(provider_name),
-            request_id), 0, 0, 0, tier, provider_name, actual_model
+        return _reject(500, "api_error", "invalid_provider_key",
+                       "Provider '{}' has no usable API key configured".format(provider_name),
+                       request_id, tier, provider_name, actual_model)
 
     # Read endpoint mode (None/''/missing normalize to "anthropic")
     mode = vendor.get("mode") or "anthropic"
     if mode not in SETTINGS.mode_values:
-        return 500, {}, _error_body(
-            "api_error", "invalid_provider_mode",
-            "Provider '{}' has invalid mode '{}'. Valid modes: {}".format(
-                provider_name, mode, ", ".join(SETTINGS.mode_values)),
-            request_id), 0, 0, 0, tier, provider_name, actual_model
+        return _reject(500, "api_error", "invalid_provider_mode",
+                       "Provider '{}' has invalid mode '{}'. Valid modes: {}".format(
+                           provider_name, mode, ", ".join(SETTINGS.mode_values)),
+                       request_id, tier, provider_name, actual_model)
 
     if mode != "anthropic":
         log_trace({
@@ -560,10 +467,9 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
     # Parse upstream URL
     parsed = parse_upstream(upstream_url)
     if parsed is None:
-        return 500, {}, _error_body(
-            "api_error", "invalid_provider_url",
-            "Provider '{}' has invalid URL: {}".format(provider_name, upstream_url),
-            request_id), 0, 0, 0, tier, provider_name, actual_model
+        return _reject(500, "api_error", "invalid_provider_url",
+                       "Provider '{}' has invalid URL: {}".format(provider_name, upstream_url),
+                       request_id, tier, provider_name, actual_model)
 
     host, port, use_ssl, path_prefix = parsed
 
@@ -572,10 +478,9 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
     _is_count_tokens = path.split("?", 1)[0].rstrip("/").endswith(
         "/messages/count_tokens")
     if mode != "anthropic" and _is_count_tokens:
-        return 400, {}, _error_body(
-            "invalid_request_error", "count_tokens_unsupported",
-            "count_tokens not supported in chat/response mode",
-            request_id), 0, 0, 0, tier, provider_name, actual_model
+        return _reject(400, "invalid_request_error", "count_tokens_unsupported",
+                       "count_tokens not supported in chat/response mode",
+                       request_id, tier, provider_name, actual_model)
 
     # Parse the request body once. Unparseable bodies skip compatibility
     # logic entirely (the transform below falls back to the original body).
@@ -910,16 +815,8 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
         })
         if _compat_suppressed(key):
             _compat_note_suppressed_request(key)
-            log_trace({
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "event": "compatibility_failed_confirmation_suppressed",
-                "request_id": request_id,
-                "provider": provider_name,
-                "mode": mode,
-                "tier": tier,
-                "actual_model": actual_model,
-                "feature": descriptor.name,
-            })
+            _log_suppressed_confirmation(request_id, tier, provider_name,
+                                         mode, actual_model, descriptor.name)
             return result
         if not _compat_retry_lock.acquire(blocking=False):
             return result
@@ -942,16 +839,8 @@ def _forward_request_impl(method, path, headers, body, handler, request_id,
                 return retry_result
             _compat_record_failed_confirmation(key)
             if _compat_suppressed(key):
-                log_trace({
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "event": "compatibility_failed_confirmation_suppressed",
-                    "request_id": request_id,
-                    "provider": provider_name,
-                    "mode": mode,
-                    "tier": tier,
-                    "actual_model": actual_model,
-                    "feature": descriptor.name,
-                })
+                _log_suppressed_confirmation(request_id, tier, provider_name,
+                                             mode, actual_model, descriptor.name)
             return result
         finally:
             _compat_retry_lock.release()
@@ -1118,204 +1007,12 @@ def _forward_core(method, path, handler, request_id, config,
                             continue
                         else:
                             err_body = _read_capped(resp, SETTINGS.max_body_size, request_id)
-                            return resp.status_code, {}, err_body, None, time.time() - total_start, retries, tier, provider_name, actual_model
+                            return ForwardResult(resp.status_code, {}, err_body, None, time.time() - total_start, retries, tier, provider_name, actual_model)
 
-                    # Non-retryable response. Headers are mapped from
-                    # Headers.raw — the only carrier of the raw wire pairs:
-                    # dict(resp.headers) lowercases keys and comma-joins
-                    # duplicate values, which would change every forwarded
-                    # header's casing. This comprehension reproduces today's
-                    # dict(resp.getheaders()) exactly: received casing,
-                    # last-wins duplicates.
-                    resp_headers = {k.decode("latin-1"): v.decode("latin-1")
-                                    for k, v in resp.headers.raw}
-                    # Dispatch lookup is case-insensitive per RFC 9110
-                    # field-name rules: HTTP/2 connections and some gateways
-                    # emit lowercased names, which a canonical-spelling
-                    # lookup on the received-casing dict above would miss.
-                    # Forwarding keeps received casing; only the dispatch
-                    # value is normalized (lowercased keys, last-wins).
-                    content_type = {k.lower(): v
-                                    for k, v in resp_headers.items()}.get(
-                                        "content-type", "").lower()
-
-                    # Determine response handling strategy based on status and Content-Type
-                    if handler is not None and 200 <= resp.status_code < 300:
-                        # 2xx response - check Content-Type to decide streaming vs buffering
-                        if "text/event-stream" in content_type:
-                            # SSE: stream with mode-appropriate rewriting/transform
-                            first_byte_ms = handler._stream_upstream_response(
-                                resp, resp.status_code, resp_headers, request_id, retries,
-                                epoch=epoch, content_type=content_type, tier=tier, mode=mode,
-                                tools_declared=tools_declared,
-                                provider=provider_name, key=key_name,
-                                retry_original_id=retry_original_id)
-                            return (resp.status_code, resp_headers, b"",
-                                    first_byte_ms, time.time() - total_start, retries, tier, provider_name, actual_model)
-                        elif "application/json" in content_type:
-                            # JSON: buffer, then dispatch mode-appropriate transform
-                            first_byte_start = time.time()
-                            chunks = []
-                            first_byte = True
-                            first_byte_elapsed = None
-                            total_bytes = 0
-
-                            for chunk in resp.iter_raw():
-                                _drain.touch()
-                                if first_byte:
-                                    first_byte_elapsed = (time.time() - first_byte_start) * 1000
-                                    first_byte = False
-                                # Slice before appending: iter_raw chunks are
-                                # wire-sized, so one chunk can cross the cap by
-                                # any amount. Appending first and testing after
-                                # would return a cap-busting body whole.
-                                keep = chunk[:SETTINGS.max_response_size - total_bytes]
-                                chunks.append(keep)
-                                total_bytes += len(chunk)
-                                if len(keep) < len(chunk):
-                                    log_trace({
-                                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                        "event": "response_size_cap_exceeded",
-                                        "request_id": request_id,
-                                        "bytes_read": total_bytes,
-                                        "limit": SETTINGS.max_response_size,
-                                    })
-                                    print("[proxy] Response size limit exceeded ({} bytes), rid={}".format(
-                                        total_bytes, request_id), file=sys.stderr)
-                                    break
-
-                            total_elapsed = time.time() - total_start
-                            resp_body = b"".join(chunks)
-
-                            # Buffered bodies cannot be woken mid-read; their stall
-                            # exits late and then fails this checkpoint (recorded
-                            # boundary). The swap's result must not reach the client.
-                            if _drain.epoch_changed(epoch):
-                                _drain.note_eviction("buffered", request_id, tier=tier,
-                                                    provider=provider_name,
-                                                    model=actual_model)
-                                return _swap_abort_tuple(request_id, total_start, retries,
-                                                         tier, provider_name, actual_model)
-
-                            if mode == "chat":
-                                resp_body = _transform_and_guard(
-                                    resp_body, tier, _chat_to_anthropic, request_id, mode, provider_name)
-                            elif mode == "response":
-                                resp_body = _transform_and_guard(
-                                    resp_body, tier, _response_to_anthropic, request_id, mode, provider_name)
-                            else:
-                                resp_body = _rewrite_json_response(
-                                    resp_body, tier, request_id)
-                            resp_headers["Content-Length"] = str(len(resp_body))
-
-                            return (resp.status_code, resp_headers, resp_body,
-                                    first_byte_elapsed, total_elapsed, retries, tier, provider_name, actual_model)
-                        else:
-                            # Other content types: chat/response modes buffer and
-                            # transform as JSON (OpenAI APIs return JSON or SSE);
-                            # anthropic mode streams unchanged (existing behavior).
-                            if mode in ("chat", "response"):
-                                first_byte_start = time.time()
-                                chunks = []
-                                first_byte = True
-                                first_byte_elapsed = None
-                                total_bytes = 0
-                                for chunk in resp.iter_raw():
-                                    _drain.touch()
-                                    if first_byte:
-                                        first_byte_elapsed = (time.time() - first_byte_start) * 1000
-                                        first_byte = False
-                                    # Slice before appending: iter_raw chunks
-                                    # are wire-sized, so one chunk can cross
-                                    # the cap by any amount.
-                                    keep = chunk[:SETTINGS.max_response_size - total_bytes]
-                                    chunks.append(keep)
-                                    total_bytes += len(chunk)
-                                    if len(keep) < len(chunk):
-                                        log_trace({
-                                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                            "event": "response_size_cap_exceeded",
-                                            "request_id": request_id,
-                                            "bytes_read": total_bytes,
-                                            "limit": SETTINGS.max_response_size,
-                                        })
-                                        print("[proxy] Response size limit exceeded ({} bytes), rid={}".format(
-                                            total_bytes, request_id), file=sys.stderr)
-                                        break
-                                total_elapsed = time.time() - total_start
-                                resp_body = b"".join(chunks)
-                                if _drain.epoch_changed(epoch):
-                                    _drain.note_eviction("buffered", request_id, tier=tier,
-                                                        provider=provider_name,
-                                                        model=actual_model)
-                                    return _swap_abort_tuple(request_id, total_start, retries,
-                                                             tier, provider_name, actual_model)
-                                transform_fn = _chat_to_anthropic if mode == "chat" else _response_to_anthropic
-                                resp_body = _transform_and_guard(
-                                    resp_body, tier, transform_fn, request_id, mode, provider_name)
-                                resp_headers["Content-Length"] = str(len(resp_body))
-                                return (resp.status_code, resp_headers, resp_body,
-                                        first_byte_elapsed, total_elapsed, retries, tier, provider_name, actual_model)
-                            else:
-                                first_byte_ms = handler._stream_upstream_response(
-                                    resp, resp.status_code, resp_headers, request_id, retries,
-                                    epoch=epoch, content_type=content_type, tier=tier, mode=mode,
-                                    tools_declared=tools_declared,
-                                    provider=provider_name, key=key_name,
-                                    retry_original_id=retry_original_id)
-                                return (resp.status_code, resp_headers, b"",
-                                        first_byte_ms, time.time() - total_start, retries, tier, provider_name, actual_model)
-
-                    # Non-2xx or no handler — buffer the body so upstream error content
-                    # stays in the trace log.
-                    first_byte_start = time.time()
-                    chunks = []
-                    first_byte = True
-                    first_byte_elapsed = None
-                    total_bytes = 0
-
-                    for chunk in resp.iter_raw():
-                        _drain.touch()
-                        if first_byte:
-                            first_byte_elapsed = (time.time() - first_byte_start) * 1000
-                            first_byte = False
-                        # Slice before appending: iter_raw chunks are
-                        # wire-sized, so one chunk can cross the cap by any
-                        # amount.
-                        keep = chunk[:SETTINGS.max_response_size - total_bytes]
-                        chunks.append(keep)
-                        total_bytes += len(chunk)
-                        if len(keep) < len(chunk):
-                            log_trace({
-                                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                "event": "response_size_cap_exceeded",
-                                "request_id": request_id,
-                                "bytes_read": total_bytes,
-                                "limit": SETTINGS.max_response_size,
-                            })
-                            print("[proxy] Response size limit exceeded ({} bytes)".format(
-                                total_bytes), file=sys.stderr)
-                            break
-
-                    total_elapsed = time.time() - total_start
-
-                    resp_body = b"".join(chunks)
-                    if _drain.epoch_changed(epoch):
-                        _drain.note_eviction("buffered", request_id, tier=tier,
-                                            provider=provider_name, model=actual_model)
-                        return _swap_abort_tuple(request_id, total_start, retries, tier,
-                                                 provider_name, actual_model)
-
-                    # Non-2xx error path: anthropic mode keeps the model rewrite it had before;
-                    # chat/response modes pass upstream error bodies through
-                    # byte-for-byte untransformed.
-                    if "application/json" in content_type and mode == "anthropic":
-                        resp_body = _rewrite_json_response(
-                            resp_body, tier, request_id)
-                        resp_headers["Content-Length"] = str(len(resp_body))
-
-                    return (resp.status_code, resp_headers, resp_body,
-                            first_byte_elapsed, total_elapsed, retries, tier, provider_name, actual_model)
+                    return _handle_response(
+                        handler, resp, mode, tier, provider_name,
+                        actual_model, request_id, epoch, total_start,
+                        retries, tools_declared, key_name, retry_original_id)
 
             except (httpx2.RequestError, httpx2.StreamError, OSError) as e:
                 last_status = 0
@@ -1357,12 +1054,12 @@ def _forward_core(method, path, handler, request_id, config,
                         "upstream: {} after {} retries".format(
                             sanitize_error(str(e)) or "connection failed", retries),
                         request_id)
-                    return 502, {}, err_body, None, total_elapsed, retries, tier, provider_name, actual_model
+                    return ForwardResult(502, {}, err_body, None, total_elapsed, retries, tier, provider_name, actual_model)
 
         total_elapsed = time.time() - total_start
-        return (last_status or 502), {}, _error_body(
+        return ForwardResult((last_status or 502), {}, _error_body(
             "api_error", "upstream_unreachable",
             "upstream: connection failed after {} retries".format(retries),
-            request_id), None, total_elapsed, retries, tier, provider_name, actual_model
+            request_id), None, total_elapsed, retries, tier, provider_name, actual_model)
     finally:
         client.close()

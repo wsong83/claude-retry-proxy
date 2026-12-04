@@ -215,7 +215,7 @@ not carried — recount on demand with the command above, or read the aggregator
 <tr><td><code>test_retry_streaming_concurrency.py</code></td>
     <td>Concurrent requests, retry-path thread safety, 429 drain bounding, accept backlog</td></tr>
 <tr><td><code>test_retry_streaming_disconnects.py</code></td>
-    <td>Client disconnects, trace-write failure, stderr misclassification guards</td></tr>
+    <td>Client disconnects, trace-write failure, stderr misclassification guards, handler-None buffered passthrough</td></tr>
 <tr><td><code>test_retry_streaming_transport.py</code></td>
     <td>Entry auth, Accept-Encoding identity, cookie isolation, IPv6 URLs</td></tr>
 <tr><td><code>test_config_keys.py</code></td>
@@ -426,6 +426,7 @@ EOF</code></pre>
 <li><code>test_client_disconnect_no_traceback</code>: Start proxy with mock upstream returning 200; send request via raw socket, close socket before reading response; assert stderr has no Traceback, contains &#x27;[proxy] client…</li>
 <li><code>test_trace_write_failure_does_not_duplicate_upstream_request</code>: A trace-write failure inside the retry loop must not be misread as a connection error and re-issue the upstream POST.</li>
 <li><code>test_retry_path_print_failure_does_not_misclassify</code>: A failing print inside the retry loop must not read as a connection error.</li>
+<li><code>test_handler_none_2xx_chat_passthrough</code> (added 2026-12-04): <code>forward_request(..., handler=None)</code> with a 2xx chat-mode JSON response returns the body byte-for-byte untransformed with the upstream Content-Length — pins the route-keyed (not status-keyed) buffered-transform dispatch.</li>
 </ul>
 <h4><code>tests/test_retry_streaming_transport.py</code> — upstream transport</h4>
 <ul>

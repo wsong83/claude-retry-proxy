@@ -899,9 +899,8 @@ def _reasoning_next_candidate(current):
 
 def _compat_merge_retries(original_result, retry_result):
     """Sum the original forwarding loop's retries with the retry's own."""
-    merged = list(retry_result)
-    merged[5] = (retry_result[5] or 0) + (original_result[5] or 0)
-    return tuple(merged)
+    return retry_result._replace(
+        retries=(retry_result.retries or 0) + (original_result.retries or 0))
 
 
 def _compat_stripped_body(body, descriptor):
