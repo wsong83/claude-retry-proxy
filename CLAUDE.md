@@ -126,7 +126,8 @@ for the rest.
   claude_retry_proxy.server --port <port>
   --config-path <path> --keys-path <path>`; pipe the passphrase via stdin; write
   `proxy-state.json`; probe readiness; roll back on failure. PID liveness/kill
-  uses `ctypes` on Windows, `os.kill` on POSIX. Readiness:
+  uses `psutil` (`pid_exists` / `Process.terminate()` — `TerminateProcess` on
+  Windows, `SIGTERM` on POSIX). Readiness:
   [doc/operations.html#readiness](doc/operations.html#readiness).
 
 - **Server**: `ThreadingHTTPServer` on 127.0.0.1. Per request:

@@ -29,6 +29,9 @@ classifiers = [
 dependencies = [
     "cryptography>=38.0",
     "httpx2>=2.13.1",
+    "psutil",  # PID liveness/kill in cli.py only; releases carried no
+               # provenance/Trusted Publishing as of the 2026-12-04 check —
+               # accepted by user decision (third-party-library policy)
 ]
 
 [project.scripts]

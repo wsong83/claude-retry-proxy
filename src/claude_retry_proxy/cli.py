@@ -16,6 +16,8 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
+import psutil
+
 from .settings import SETTINGS, resolve_trace_file
 from .config import _load_config_for_validation, validate_config
 from .keys import load_keys_file, vendor_key_names
@@ -51,91 +53,26 @@ def _trace(msg):
 # ---------------------------------------------------------------------------
 
 def is_pid_alive(pid):
-    """Check if process is alive (cross-platform).
+    """Check if process is alive (cross-platform, via psutil).
 
-    On Windows, tries OpenProcess + WaitForSingleObject via ctypes first
-    (fast, no subprocess spawn). Falls back to tasklist with timeout if
-    OpenProcess fails (permission edge case on some Windows configs).
-    On POSIX, uses os.kill(pid, 0).
+    psutil.pid_exists handles uniformly what the old cascade
+    approximated: access-mask classes on Windows (OpenProcess-based,
+    exit-code aware), os.kill(pid, 0) semantics on POSIX — an
+    unreaped zombie still reads alive, exactly as before, which is
+    the safe property the stop contract documents. Check failure
+    reads conservative-True, matching the old tasklist-error stance.
     """
     _trace("is_pid_alive: pid={}".format(pid))
     if pid is None:
         _trace("is_pid_alive: pid is None -> False")
         return False
-    if sys.platform == "win32":
-        import ctypes
-        try:
-            # Try SYNCHRONIZE first — available for any visible process
-            SYNCHRONIZE = 0x00100000
-            kernel32 = ctypes.windll.kernel32
-            kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
-            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
-            if not handle:
-                # SYNCHRONIZE failed — try PROCESS_QUERY_LIMITED_INFORMATION
-                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-            if handle:
-                # WaitForSingleObject with zero timeout returns immediately:
-                #   WAIT_OBJECT_0 (0)     = process exited
-                #   WAIT_TIMEOUT  (0x102) = still running
-                WAIT_TIMEOUT = 0x00000102
-                ret = kernel32.WaitForSingleObject(handle, 0)
-                kernel32.CloseHandle(handle)
-                alive = ret == WAIT_TIMEOUT
-                _trace("is_pid_alive: {} (win32)".format(alive))
-                return alive
-            # OpenProcess failed with both access masks — fall back to tasklist
-            _trace("is_pid_alive: OpenProcess failed, falling back to tasklist")
-        except Exception as e:
-            _trace("is_pid_alive: ctypes error: {}, falling back to tasklist".format(e))
-        # Fallback: use tasklist with timeout
-        import subprocess
-        try:
-            result = subprocess.run(
-                ["tasklist", "/FI", "PID eq {}".format(pid)],
-                capture_output=True, text=True, timeout=5)
-            alive = str(pid) in result.stdout
-            _trace("is_pid_alive: {} (win32, tasklist)".format(alive))
-            return alive
-        except Exception as e:
-            _trace("is_pid_alive: tasklist error: {}, assuming alive".format(e))
-            return True  # conservative: assume alive so cleanup proceeds
-    else:
-        try:
-            os.kill(pid, 0)
-            _trace("is_pid_alive: True (posix)")
-            return True
-        except OSError:
-            _trace("is_pid_alive: False (posix)")
-            return False
-
-
-def kill_process_windows(pid):
-    """Terminate a process by PID using Windows API.
-
-    Uses OpenProcess + TerminateProcess directly instead of taskkill /F,
-    which can interfere with the calling process on some Windows versions.
-    """
-    _trace("kill_process_windows: pid={}".format(pid))
-    import ctypes
-    PROCESS_TERMINATE = 0x0001
     try:
-        kernel32 = ctypes.windll.kernel32
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
-        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
-        if handle:
-            _trace("kill_process_windows: OpenProcess succeeded, terminating")
-            kernel32.TerminateProcess(handle, 0)
-            kernel32.CloseHandle(handle)
-            _trace("kill_process_windows: terminated and closed handle")
-            return True
-        else:
-            _trace("kill_process_windows: OpenProcess returned null handle")
+        alive = psutil.pid_exists(pid)
     except Exception as e:
-        _trace("kill_process_windows: exception: {}".format(e))
-    return False
+        _trace("is_pid_alive: psutil error: {}, assuming alive".format(e))
+        alive = True
+    _trace("is_pid_alive: {}".format(alive))
+    return alive
 
 
 # ---------------------------------------------------------------------------
@@ -706,35 +643,24 @@ def cmd_stop(args):
         except KeyboardInterrupt:
             _trace("cmd_stop: interrupted, proceeding to cleanup")
 
-    # 3. Force kill if still running
+    # 3. Force kill if still running. psutil terminate() is the same
+    #    primitive the old branches used (TerminateProcess on Windows,
+    #    SIGTERM on POSIX). No SIGKILL escalation: PID liveness is not
+    #    proxy identity, the state file is deliberately preserved on
+    #    failure, and an unrecoverable kill of an unverified PID would
+    #    repeat on every later stop — see doc/operations.html#stop-contract.
     if pid and is_pid_alive(pid):
         _trace("cmd_stop: force-killing pid={}".format(pid))
-        if sys.platform == "win32":
-            kill_process_windows(pid)
+        try:
+            psutil.Process(pid).terminate()
+        except psutil.NoSuchProcess:
+            _trace("cmd_stop: process already gone")
+        except psutil.AccessDenied as e:
+            _trace("cmd_stop: access denied terminating pid={}: {}".format(pid, e))
+        time.sleep(0.3)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and is_pid_alive(pid):
             time.sleep(0.3)
-        else:
-            import signal
-            # A kill raising ProcessLookupError/OSError means the process is
-            # already gone — treated as exit, not failure.
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-            # The SIGTERM above is sent on best-effort liveness alone
-            # (is_pid_alive is os.kill(pid, 0), which answers "does something
-            # hold this PID", not "is it our proxy"), and that is accepted
-            # here: a wrong target that ignores SIGTERM is unharmed, and if it
-            # does die, the next `stop` simply re-checks. No SIGKILL
-            # escalation, though: an unrecoverable kill of an unverified PID
-            # would be a different matter — and because the state file is
-            # deliberately preserved on failure, every later `stop` would
-            # repeat it. A proxy that survives SIGTERM is reported (rc 1,
-            # WARNING naming the PID, state file preserved) and left for a
-            # human — the deadlock escalation once defended against is fixed
-            # by the handler's thread dispatch.
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline and is_pid_alive(pid):
-                time.sleep(0.3)
 
     # 4. Re-check liveness — a failed stop must preserve the PID record
     if pid and is_pid_alive(pid):
