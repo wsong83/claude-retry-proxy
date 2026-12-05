@@ -220,7 +220,7 @@ def test_switch_nesting_gate_precedes_key_echo():
     exists at all, and it does not carry the key echo. The shared gate
     branch's status, flat `{"error","code"}` shape, `nesting_limit_exceeded`
     code and limit-naming message are pinned end-to-end over a real proxy by
-    `test_nesting_limit_admin_body` (test_tier_routing.py); repeating them here
+    `test_nesting_limit_admin_body` (test_nesting_limit.py); repeating them here
     would read as two independent pins of one branch. What only this test can
     show is the ORDER, and `invalid key name`'s absence is the assertion that
     carries it — a handler reordered to validate first, or a gate removed,
