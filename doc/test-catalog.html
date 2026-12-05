@@ -77,7 +77,7 @@ survived across runs, and because Windows recycles PID numbers aggressively, <co
 run — the harness, every spawned CLI subprocess and every spawned server inherit it through
 <code>os.environ.copy()</code> — and <code>run_cli</code>'s per-test loop removes the file after
 every test, so no test inherits one left by an earlier test. Since 2026-10-16 the
-removals the <code>test_cli.py</code> bodies perform go through the shared
+removals the CLI test modules' bodies perform go through the shared
 <code>_remove_test_state_file()</code> helper — plan 2026-10-15-test-harness-robustness
 single-sourced eight hand-rolled copies of that removal, seven of them ahead of a CLI
 <code>start</code> (<code>cmd_start</code> otherwise refuses the run with
@@ -224,7 +224,15 @@ not carried — recount on demand with the command above, or read the aggregator
     <td>The two-document loader: merged load, the required sibling, leftover-key warnings, sibling
         resolution, and the unreadable-shape conversion</td></tr>
 <tr><td><code>test_cli.py</code></td>
-    <td>CLI lifecycle: start, stop, status, reload</td></tr>
+    <td>CLI stop and state-file lifecycle (kept module; chains the three sub-module <code>ALL_TESTS</code> lists)</td></tr>
+<tr><td><code>_cli_support.py</code></td>
+    <td>Not a test module. Shared CLI-test helpers, moved byte-verbatim from <code>test_cli.py</code></td></tr>
+<tr><td><code>test_cli_commands.py</code></td>
+    <td>The command surface: start validation and templates, stdout cleanliness, status, reload</td></tr>
+<tr><td><code>test_cli_startup.py</code></td>
+    <td>Startup aborts, state paths, per-run isolation, run_cli-loop state cleanup</td></tr>
+<tr><td><code>test_cli_port.py</code></td>
+    <td>Port ownership, occupied-port refusals, per-attempt stderr, readiness-wait contract</td></tr>
 <tr><td><code>test_trace.py</code></td>
     <td>Trace logging and trace analysis</td></tr>
 <tr><td><code>test_tier_routing.py</code></td>
@@ -249,7 +257,7 @@ not carried — recount on demand with the command above, or read the aggregator
         <code>handler_class</code> signature and the absence of a bare <code>main</code> in
         lifecycle.py, the zero-arg <code>server.main</code> entry wrapper (fast-fail
         complement — the behavioral no-arg pin is the spawned <code>s.main()</code> path in
-        test_cli.py), the frozen-surface re-export identity of
+        <code>test_cli_startup.py</code>), the frozen-surface re-export identity of
         <code>_BestEffortStderr</code>/<code>_ProxyHTTPServer</code> through server.py, and
         the <code>--help</code> import/argparse smoke (help-branch net only — entry wiring
         is the direct-spawn CLI tests, body execution the gates' READY spawn)</td></tr>
@@ -901,31 +909,43 @@ EOF</code></pre>
 
 <p><strong>Scope:</strong> Start, stop, status, and reload as the operator runs them — including the passphrase pipe and readiness probe.</p>
 
-<h4><code>tests/test_cli.py</code> — CLI lifecycle</h4>
+<h4><code>tests/test_cli.py</code> — stop and state-file lifecycle</h4>
 <ul>
-<li><code>test_cli_status_shows_loader_error</code>: A deleted or malformed <code>models.json</code> makes <code>status</code> print the loader diagnostic rather than silently omitting the tier section.</li>
 <li><code>test_stop_cleans_proxy_state</code>: Start proxy, force-kill server, run stop, verify proxy-state.json deleted.</li>
 <li><code>test_stop_trace_with_proxy</code>: Start proxy, run claude-retry-proxy stop; verify stderr shows graceful-stop sequence.</li>
 <li><code>test_stop_cleans_proxy_state_lock</code>: Create proxy-state.json with a dead PID; run stop; verify state file deleted.</li>
 <li><code>test_stop_returns_one_and_keeps_state_file_when_proxy_survives</code>: Drives <code>cmd_stop</code> through a child process against a stub that answers the graceful request but never dies; asserts exit 1, that <code>proxy-state.json</code> <em>survives</em> (the record that makes the orphan findable), and that <code>Proxy: stopped</code> was never printed. Hand-traced against the pre-fix <code>cmd_stop</code>, where both assertions fail — so it is a real regression guard, not a tautology.</li>
 <li><code>test_sigterm_shutdown_is_graceful_on_posix</code>: POSIX-gated. Spawns a proxy directly, polls the trace for <code>proxy_ready</code> (the positive post-registration signal — a bare sleep would race the handler registration), sends <code>SIGTERM</code>, and asserts the exit code is <strong>0</strong> along with the state-file removal and the closing <code>proxy_stop</code> marker. The exit-code assertion is the one behavioural pin for the daemon-thread dispatch: a handler that crashes but still runs <code>lifecycle.run_server</code>'s <code>finally</code> exits 1 and would otherwise pass every other assertion. Skips on Windows by design — <code>os.kill(pid, SIGTERM)</code> there is <code>TerminateProcess</code>, which never runs the handler, which is exactly how the deadlock survived on a Windows dev box.</li>
+</ul>
+
+<h4><code>tests/test_cli_commands.py</code> — the command surface: start, status, reload</h4>
+<ul>
 <li><code>test_start_stdout_not_contaminated</code>: Start proxy with plain keys; assert stdout clean (no trace, no key material).</li>
 <li><code>test_cli_reload</code>: claude-retry-proxy reload sends reload request to running proxy.</li>
-<li><code>test_cli_start_template_flow</code>: Parameterized start flow — template present → copied + message; template absent → both ERROR lines, exit 1; capture-failure branch → truthful create error.</li>
 <li><code>test_start_rejects_uncatalogued_model_selector_at_cli</code>: A config the canonical validate_config refuses (e.g. a tier key selector naming no key) fails cmd_start pre-spawn with the aggregated list — the same config is refused by the spawned server (dual enforcement point).</li>
+<li><code>test_cli_start_template_flow</code>: Parameterized start flow — template present → copied + message; template absent → both ERROR lines, exit 1; capture-failure branch → truthful create error.</li>
 <li><code>test_cli_start_invalid_config</code>: Start with broken config → exit 1, specific error.</li>
 <li><code>test_cli_status_shows_tiers</code>: Status output includes tier → provider → model mapping.</li>
+<li><code>test_cli_status_shows_loader_error</code>: A deleted or malformed <code>models.json</code> makes <code>status</code> print the loader diagnostic rather than silently omitting the tier section.</li>
 <li><code>test_start_status_reload_tier_lines_show_key</code>: Tier display lines in start, status, and reload all carry the [key=NAME] suffix when a tier has a key selector set.</li>
+</ul>
+
+<h4><code>tests/test_cli_startup.py</code> — startup aborts and state paths</h4>
+<ul>
 <li><code>test_startup_aborts_on_unwritable_trace_path</code>: An unwritable trace path aborts startup before READY.</li>
 <li><code>test_startup_aborts_on_unwritable_state_path</code>: An unwritable state path aborts startup before READY.</li>
 <li><code>test_relative_state_path_starts_and_writes</code>: A bare relative PROXY_STATE_FILE must not abort startup.</li>
 <li><code>test_startup_abort_exits_one_with_failing_stderr</code>: An unwritable trace path still aborts with exit 1 when stderr is broken.</li>
-<li><code>test_start_refuses_occupied_port</code>: A start against a <code>SO_REUSEADDR</code>-bound occupier — the bind kind the proxy itself uses — exits 1, names the port, leaves no state file, and leaves the occupier serving. Load-bearing on Windows (the pre-fix probe accepted the duplicate bind and the CLI reported success); green on POSIX before and after.</li>
-<li><code>test_server_refuses_occupied_port_directly</code>: A directly spawned server never reaches readiness against an occupied port, exits non-zero, and names the port on stderr. Readiness is asserted from the <code>proxy_ready</code> trace event, <em>not</em> the spawn helper's <code>probe_ok</code> — that helper's TCP fallback is answered by the occupier's socket and reads True whether the child bound the port or refused it.</li>
-<li><code>test_start_failure_reports_only_this_attempts_stderr</code>: Two failing starts in sequence, each with its own blocked trace path; the second attempt's reported diagnostic carries its own child line and excludes the first attempt's, pinning the per-attempt byte window over the append-only <code>proxy-stderr.log</code>.</li>
-<li><code>test_proxy_http_server_class_pins_platform_reuse</code>: Pins the listener half of the port-ownership change, which the CLI-level occupancy tests cannot reach — the pre-bind probe refuses an occupied port before the class is constructed. Asserts <code>_ProxyHTTPServer.allow_reuse_address == (sys.platform != &quot;win32&quot;)</code>, then that constructing the class directly against a <code>SO_REUSEADDR</code>-bound occupier raises <code>OSError</code>. Both assertions fail under a reverted <code>True</code> flag (measured), so the pin is not vacuous.</li>
 <li><code>test_state_file_path_is_per_run_isolated</code>: The harness state path is keyed to the runner PID (<code>claude-retry-proxy-test-state-&lt;pid&gt;.json</code>), is distinct from the legacy fixed name, and the harness constant agrees with <code>os.environ[&#x27;PROXY_STATE_FILE&#x27;]</code> within the run — the regression guard against a revert to a fixed machine-global path whose dead PID could be recycled and trip <code>start</code>&#x27;s liveness gate.</li>
 <li><code>test_run_cli_loop_clears_direct_spawn_state_file</code>: A child <code>run_cli</code> drives a direct <code>_start_proxy_server_directly</code> spawn that hard-kills its server leaving the state file behind; a sentinel test then asserts the loop removed it between tests. Guards the chokepoint that closes the leak for spawn paths bypassing the wrapper <code>cleanup()</code> closures.</li>
+</ul>
+
+<h4><code>tests/test_cli_port.py</code> — port ownership and readiness</h4>
+<ul>
+<li><code>test_start_refuses_occupied_port</code>: A start against a <code>SO_REUSEADDR</code>-bound occupier — the bind kind the proxy itself uses — exits 1, names the port, leaves no state file, and leaves the occupier serving. Load-bearing on Windows (the pre-fix probe accepted the duplicate bind and the CLI reported success); green on POSIX before and after.</li>
+<li><code>test_server_refuses_occupied_port_directly</code>: A directly spawned server never reaches readiness against an occupied port, exits non-zero, and names the port on stderr. Readiness is asserted from the <code>proxy_ready</code> trace event, <em>not</em> the spawn helper's <code>probe_ok</code> — that helper's TCP fallback is answered by the occupier's socket and reads True whether the child bound the port or refused it.</li>
+<li><code>test_proxy_http_server_class_pins_platform_reuse</code>: Pins the listener half of the port-ownership change, which the CLI-level occupancy tests cannot reach — the pre-bind probe refuses an occupied port before the class is constructed. Asserts <code>_ProxyHTTPServer.allow_reuse_address == (sys.platform != &quot;win32&quot;)</code>, then that constructing the class directly against a <code>SO_REUSEADDR</code>-bound occupier raises <code>OSError</code>. Both assertions fail under a reverted <code>True</code> flag (measured), so the pin is not vacuous.</li>
+<li><code>test_start_failure_reports_only_this_attempts_stderr</code>: Two failing starts in sequence, each with its own blocked trace path; the second attempt's reported diagnostic carries its own child line and excludes the first attempt's, pinning the per-attempt byte window over the append-only <code>proxy-stderr.log</code>.</li>
 <li><code>test_readiness_wait_grants_second_window_to_slow_alive_child</code> (added 2026-11-04): The readiness wait's liveness-gated extension, half one. A child whose READY marker arrives inside the <em>second</em> window is still reported ready — the wait grants a still-alive child exactly one extra window after the first expires, because a healthy child that misses the deadline under whole-suite load is slow, not dead. Driven against <code>_wait_for_readiness</code> with a fake process whose READY event fires late, and an elapsed assertion proving the success came from the second window; the socket seam is stubbed (an always-refusing stand-in restored on exit) so the case is deterministic regardless of how the host treats connects to closed ports. Calibrated red against a single-window mutant of the helper, tests unedited.</li>
 <li><code>test_readiness_wait_returns_false_fast_for_dead_child</code> (added 2026-11-04): The extension's boundary, dead side. A child that has already exited ends the wait immediately with <code>probe_ok=False</code> — measured at effectively zero elapsed time, well inside one window — pinning that a dead child earns no extension and the failure contract is unchanged from the single-window era.</li>
 <li><code>test_readiness_wait_bounds_hung_alive_child</code> (added 2026-11-04): The extension's boundary, hung side. A child that stays alive but never signals readiness is bounded at exactly two windows and then fails with the same <code>probe_ok=False</code> contract — no third window, no unbounded patience. Same fake-process/stub seam as its siblings; calibrated red against the single-window mutant. This is also the case that pins the probe's socket hygiene (added 2026-11-04, review pass 3): against a counted stand-in socket, every socket the refusal path creates is closed exactly once (<code>created == closed</code>, and the probe actually ran) — calibrated red against the closure removed, so the leak cannot silently return.</li>
@@ -1168,7 +1188,7 @@ anthropic mode still gets the top-level <code>model</code> rewrite.</li>
 <code>main</code> — the rename pin for the extracted startup sequence.</li>
 <li><code>test_lifecycle_entry_wrapper</code>: <code>server.main</code> stays callable with
 zero required arguments — the fast-fail complement; the behavioral no-arg pin is the
-spawned <code>s.main()</code> driver in test_cli.py.</li>
+spawned <code>s.main()</code> driver in <code>test_cli_startup.py</code>.</li>
 <li><code>test_lifecycle_frozen_surface_identity</code>: <code>srv._BestEffortStderr</code>
 and <code>srv._ProxyHTTPServer</code> are the lifecycle module's objects (re-export, not a
 copy) — the frozen-surface guard for the tests that read them through
