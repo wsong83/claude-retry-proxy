@@ -10,7 +10,7 @@
 
 <h1>Architecture<span class="sub">How a request is routed, retried, and rewritten</span></h1>
 
-<p><strong>Last updated:</strong> 2026-11-17</p>
+<p><strong>Last updated:</strong> 2026-12-04</p>
 
 <p>This page describes the path a request takes from the moment it reaches the proxy to the
 moment a response leaves it. It is the reference the other pages link back into — in
@@ -650,12 +650,13 @@ consequence is that those bodies also flow into the trace log when
         recorded</td></tr>
 </table>
 
-<p>The response cap is enforced at seven read loops: four for streamed responses — the silent
-forwarding path, the client-disconnect-aware path, and the two audit paths — and three in
-<code>_forward_core</code> for buffered reads (a 2xx <code>application/json</code> body, a 2xx
-body of another content type under a non-anthropic mode, and any non-2xx body). Every one of
-those sites emits the same event when it truncates, so a truncated response is visible in the
-trace rather than silently short.</p>
+<p>The response cap is enforced inside shared capped-read paths: streamed responses are bounded
+by the streaming read paths (the silent forwarding path, the client-disconnect-aware path, and
+the audit paths), and every buffered read — whichever route reaches it — goes through one
+shared capped-read helper, <code>_buffer_capped</code> in <code>response_handling.py</code> (the
+buffered arm of <code>_handle_response</code>, extracted from <code>_forward_core</code>). Every
+one of those sites emits the same event when it truncates, so a truncated response is visible in
+the trace rather than silently short.</p>
 
 <p>Truncation is not something the client can act on beyond the missing bytes: on a streamed
 response the status and headers have already been sent by the time the cap is reached. The cap's
@@ -917,6 +918,6 @@ readiness is two-phase and why the trace carries a marker of its own; see
 <a href="operations.html#readiness">operations.html#readiness</a> and
 <a href="trace-log.html#markers">trace-log.html#markers</a>.</p>
 
-<footer>Last updated: 2026-11-17</footer>
+<footer>Last updated: 2026-12-04</footer>
 </body>
 </html>

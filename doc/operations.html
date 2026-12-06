@@ -426,8 +426,8 @@ to finish, and a shutdown does not wait at all.</p>
 <p>Shutdown is <em>asked</em> for, not assumed — and the exit code reports what actually happened
 rather than what was attempted. <code>claude-retry-proxy stop</code> sends the graceful
 <code>/admin/shutdown</code> request, then waits up to <strong>5 seconds</strong>, then
-force-kills if the process is still alive (<code>taskkill</code> on Windows,
-<code>SIGTERM</code> on POSIX). Every one of those bounds runs on a monotonic clock, so a
+force-kills if the process is still alive (<code>TerminateProcess</code> on
+Windows via psutil, <code>SIGTERM</code> on POSIX). Every one of those bounds runs on a monotonic clock, so a
 wall-clock step cannot lengthen or shorten a documented deadline.</p>
 
 <p>If the process is <em>still</em> alive after the force-kill, <code>stop</code>

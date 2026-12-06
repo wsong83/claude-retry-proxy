@@ -113,7 +113,10 @@ Always returns a new list (never mutates the input). One Anthropic
     top-level blocks and those nested inside `tool_result` content alike, the
     latter riding the following user message because OpenAI `role:tool`
     messages cannot carry images; an inconvertible image is counted as dropped
-    rather than becoming a part; unknown blocks are stripped; tool_use and
+    rather than becoming a part; unknown blocks are stripped; a message whose
+    role is neither user nor assistant (the client's mid-conversation "system"
+    announcements) is rebuilt with only its text blocks, everything else
+    stripped and counted; tool_use and
     tool_result are converted to OpenAI tool_calls / role:tool messages;
     cache_control is stripped from kept blocks.
     cache_control_stripped is reported to the caller via the optional
@@ -329,7 +332,21 @@ Always returns a new list (never mutates the input). One Anthropic
             elif text:
                 out.append({"role": role, "content": text})
         else:
-            out.append({"role": role, "content": content})
+            # Rebuild non-user/assistant roles (mid-conversation "system"
+            # announcements) text-only: Anthropic-only blocks such as
+            # tool_addition otherwise leak upstream and are rejected 422.
+            text_parts = []
+            for block in content:
+                if not isinstance(block, dict):
+                    dropped["unknown"] += 1
+                    continue
+                if block.get("type") == "text":
+                    text_parts.append(block.get("text"))
+                    continue
+                dropped["unknown"] += 1
+            text = "\n".join(t for t in text_parts if isinstance(t, str))
+            if text:
+                out.append({"role": role, "content": text})
     # Always-present pass, over the fully built list: the predicate is global
     # (does the conversation contain a tool call?), so it cannot live in the
     # per-message loop. Inert with no field name to write (selection "none").

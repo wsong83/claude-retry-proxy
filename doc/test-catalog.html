@@ -10,7 +10,7 @@
 
 <h1>Test Catalog<span class="sub">Suite layout, harness isolation, and testing patterns</span></h1>
 
-<p><strong>Last updated:</strong> 2026-11-16</p>
+<p><strong>Last updated:</strong> 2026-12-05</p>
 
 <p>The suite is a set of per-area modules merged by a single aggregator. It runs against
 <em>real</em> proxy processes and <em>real</em> mock upstream servers over loopback sockets —
@@ -146,7 +146,7 @@ not carried — recount on demand with the command above, or read the aggregator
 <tr><th>Module</th><th>Covers</th></tr>
 <tr><td><code>test_compat.py</code></td>
     <td>The compatibility learner's <code>_CompatState</code> persistence layer
-        (kept module; chains the four sub-module <code>ALL_TESTS</code> lists).
+        (kept module; chains the five sub-module <code>ALL_TESTS</code> lists).
         See <a href="compatibility.html">compatibility.html</a>.</td></tr>
 <tr><td><code>test_compat_cm.py</code></td>
     <td>The compatibility learner's <code>context_management</code> live loop —
@@ -160,6 +160,10 @@ not carried — recount on demand with the command above, or read the aggregator
 <tr><td><code>test_compat_reasoning.py</code></td>
     <td>The compatibility learner's <code>reasoning_field</code> credit learner —
         walk, rescue, admin carry</td></tr>
+<tr><td><code>test_compat_late_tools.py</code></td>
+    <td>The compatibility learner's <code>late_tool_blocks</code> feature —
+        mid-conversation tool-announcement block presence and strip, the deliberately-generic
+        400 matcher, and the learn / probe / delist flow through a live proxy</td></tr>
 <tr><td><code>_compat_support.py</code></td>
     <td>Not a test module. Shared compatibility-learning fixtures and constants,
         moved byte-verbatim from <code>test_compat.py</code></td></tr>
@@ -211,7 +215,7 @@ not carried — recount on demand with the command above, or read the aggregator
 <tr><td><code>test_retry_streaming_concurrency.py</code></td>
     <td>Concurrent requests, retry-path thread safety, 429 drain bounding, accept backlog</td></tr>
 <tr><td><code>test_retry_streaming_disconnects.py</code></td>
-    <td>Client disconnects, trace-write failure, stderr misclassification guards</td></tr>
+    <td>Client disconnects, trace-write failure, stderr misclassification guards, handler-None buffered passthrough</td></tr>
 <tr><td><code>test_retry_streaming_transport.py</code></td>
     <td>Entry auth, Accept-Encoding identity, cookie isolation, IPv6 URLs</td></tr>
 <tr><td><code>test_config_keys.py</code></td>
@@ -232,7 +236,13 @@ not carried — recount on demand with the command above, or read the aggregator
 <tr><td><code>test_trace.py</code></td>
     <td>Trace logging and trace analysis</td></tr>
 <tr><td><code>test_tier_routing.py</code></td>
-    <td>Tier resolution, model resolution, reverse lookup</td></tr>
+    <td>Tier routing and model resolution (kept module; chains the three sub-module const lists)</td></tr>
+<tr><td><code>test_model_rewrite.py</code></td>
+    <td>Response model rewriting: buffered and SSE rewrite, leading-event degradation, the scan budget, and the two-tiers-same-model collision</td></tr>
+<tr><td><code>test_error_envelopes.py</code></td>
+    <td>Request-entry rejection shapes and the error envelope conformance pins</td></tr>
+<tr><td><code>test_nesting_limit.py</code></td>
+    <td>The nesting-limit guard across the client, upstream, SSE, transform, capture, and admin sites</td></tr>
 <tr><td><code>test_nesting.py</code></td>
     <td>The payload-nesting policy (<code>MAX_JSON_NESTING_DEPTH</code>): the scanner's accept/reject boundary, its bytes fast path and its <code>str</code>/<code>bytes</code>/<code>bytearray</code> type contract, its totality on malformed input, the repaired-prefix path diagnostic with its bounded walk and named degrades, the single-sourced <code>nesting_limit_exceeded</code> event builder and site vocabulary, and the deterministic encode/decode guard contracts — see <a href="architecture.html#nesting-limit">architecture.html#nesting-limit</a></td></tr>
 <tr><td><code>test_unit.py</code></td>
@@ -315,7 +325,7 @@ EOF</code></pre>
 
 <h3 id="cat-1">Category 1 — Routing and Configuration</h3>
 
-<p><strong>Scope:</strong> How a request's model name becomes a tier, and how a config is validated against the keys file before the proxy will start.</p>
+<p><strong>Scope:</strong> How a request's model name becomes a tier, and how a config is validated against the keys file before the proxy will start; the category also carries the response model rewrite, the request-rejection and error-envelope conformance pins, and the nesting-limit guard sites.</p>
 
 <h4><code>tests/test_tier_routing.py</code> — tier and model resolution</h4>
 <ul>
@@ -325,6 +335,10 @@ EOF</code></pre>
 <li><code>test_model_resolution_pattern_match</code>: Send request with model name containing tier keyword (e.g. &quot;my-sonnet-model&quot;), verify pattern-match resolves to sonnet tier.</li>
 <li><code>test_model_resolution_unknown_rejected</code>: Send request with unrecognized model name (e.g. &quot;gpt-4&quot;), verify 400 error with valid tier list.</li>
 <li><code>test_model_resolution_none_rejected</code>: Send request with {&quot;model&quot;: null}, verify 400 error (not crash).</li>
+</ul>
+
+<h4><code>tests/test_model_rewrite.py</code> — response model rewrite</h4>
+<ul>
 <li><code>test_response_model_rewrite</code>: Verify response model name is replaced with tier name (non-streaming).</li>
 <li><code>test_response_model_rewrite_streaming</code>: Verify SSE message_start event has tier name, subsequent events unchanged.</li>
 <li><code>test_response_model_rewrite_streaming_non_message_start</code> (revised 2026-11-22): Leading non-<code>message_start</code> events forward unchanged — and the following <code>message_start</code> IS rewritten to the tier, with the upstream model name absent.</li>
@@ -334,7 +348,18 @@ EOF</code></pre>
 <li><code>test_response_model_rewrite_nonobject_message_start</code> (added 2026-11-22): An <code>event: message_start</code> frame over a non-object payload (<code>data: [1,2]</code>) degrades — forwards byte-identically and ends the rewrite scan (the <code>event:</code> line still declares <code>message_start</code>) — the response stays a single clean 200 stream and a later message_start keeps the upstream model name. Teeth-calibrated end-to-end against the pre-guard source, which answered the primitive's crash with a corrupt <code>502</code> status line inside the SSE body.</li>
 <li><code>test_two_tiers_same_model_same_provider</code>: Two tiers mapping to the same model from the same provider: the server starts, each request routes to the shared model, and JSON + SSE responses are rewritten to the…</li>
 <li><code>test_response_model_rewrite_upstream_model</code>: Upstream returns an arbitrary model name → rewritten to tier name (unconditional rewrite).</li>
+</ul>
+
+<h4><code>tests/test_error_envelopes.py</code> — rejection shapes and the error envelope</h4>
+<ul>
 <li><code>test_non_object_body_rejected</code>: Every non-object JSON body (<code>null</code>, <code>123</code>, <code>&quot;x&quot;</code>, <code>[1,2]</code>, <code>true</code>, <code>3.14</code>) returns 400 <code>invalid_body_type</code> rather than aborting with zero bytes — previously <code>data.get(...)</code> raised <code>AttributeError</code>.</li>
+<li><code>test_error_envelope_shape</code>: <code>path_not_allowed</code> (400), <code>payload_too_large</code> (413) and <code>upstream_unreachable</code> (502, read from the response rather than the trace) each carry top-level <code>type == &quot;error&quot;</code>, an <code>error</code> object with type/code/message, and a non-empty top-level <code>request_id</code>.</li>
+<li><code>test_unrecognized_model_injection_safe</code>: A model name carrying JSON metacharacters cannot break the envelope — the message interpolates the client-supplied name verbatim, so the body must come from <code>json.dumps</code> rather than string interpolation.</li>
+<li><code>test_get_v1_models_404_envelope</code>: <code>do_GET</code>'s default branch answers any non-admin GET, and that response is not an admin surface — so <code>GET /v1/models</code> is an Anthropic-surface 404 carrying the envelope (<code>not_found_error</code> / <code>not_found</code>).</li>
+</ul>
+
+<h4><code>tests/test_nesting_limit.py</code> — the nesting-limit guard</h4>
+<ul>
 <li><code>nesting-limit-client-body</code>: The limit test for the client body (rewritten 2026-10-25 from <code>test_deep_nested_body_invalid_json</code>, which pinned the interpreter's decode ceiling). At exactly the limit the body is accepted <em>and the transform is proven to have run</em> — a normalized schema pattern on the wire, and no <code>transform_failure</code> event — using a fixture that carries more than <code>limit</code> brackets in total, so the scanner's slow path cannot be skipped by its count fast path and an off-by-one cannot hide. At limit+1 the answer is 400 <code>nesting_limit_exceeded</code>, naming the limit and a <code>$</code>-rooted path, with the trace carrying the event at <code>site: &quot;request_body&quot;</code> and a pre-routing <code>request</code> entry; nothing reaches upstream. Far past the limit is refused the same way.</li>
 <li><code>nesting-limit-leading-close-body</code>: A body whose leading bytes are stray closing brackets (<code>]]]]</code>, then a deep chain) is answered 400 with the offset-only diagnostic — the scanner is total (a close at depth 0 is ignored, never popping an empty stack) and the repaired-prefix parse simply fails to locate a path.</li>
 <li><code>nesting-limit-buffered-response-body</code>: An upstream buffered body nested past the limit is forwarded <em>byte-identical</em> — the model rewrite is skipped, so the client sees the upstream's own model name — with one <code>nesting_limit_exceeded</code> event at <code>site: &quot;response_rewrite&quot;</code>.</li>
@@ -342,9 +367,6 @@ EOF</code></pre>
 <li><code>nesting-limit-response-transform</code> (added 2026-10-26): A >limit buffered <em>chat-mode</em> body is forwarded byte-identical by the transform guard, with <code>nesting_limit_exceeded</code> at <code>site: &quot;response_transform&quot;</code> carrying mode/provider/tier and no <code>transform_failure</code> — the distinct site proves the nesting guard fired, not the total-parse guard.</li>
 <li><code>nesting-limit-response-body-capture</code> (added 2026-10-26): Under <code>PROXY_LOG_ALL</code> the buffered upstream body is a second parsed payload; a >limit body degrades at <code>site: &quot;response_body_capture&quot;</code> and the request entry carries the decoded text rather than a parsed object, while the client still receives the upstream bytes. The event carries the <code>tier</code> in scope at that site (restored by the single-sourced builder) and the shared <code>degrade</code> field (null: a path resolves).</li>
 <li><code>nesting-limit-admin-body</code>: A deep admin body is refused 400 in the admin surface's flat shape (<code>{&quot;error&quot;: …, &quot;code&quot;: &quot;nesting_limit_exceeded&quot;}</code> — no envelope, no <code>type</code> key), while a normal admin body is still served.</li>
-<li><code>test_error_envelope_shape</code>: <code>path_not_allowed</code> (400), <code>payload_too_large</code> (413) and <code>upstream_unreachable</code> (502, read from the response rather than the trace) each carry top-level <code>type == &quot;error&quot;</code>, an <code>error</code> object with type/code/message, and a non-empty top-level <code>request_id</code>.</li>
-<li><code>test_unrecognized_model_injection_safe</code>: A model name carrying JSON metacharacters cannot break the envelope — the message interpolates the client-supplied name verbatim, so the body must come from <code>json.dumps</code> rather than string interpolation.</li>
-<li><code>test_get_v1_models_404_envelope</code>: <code>do_GET</code>'s default branch answers any non-admin GET, and that response is not an admin surface — so <code>GET /v1/models</code> is an Anthropic-surface 404 carrying the envelope (<code>not_found_error</code> / <code>not_found</code>).</li>
 </ul>
 
 <h4><code>tests/test_config_split.py</code> — the two-document config loader</h4>
@@ -430,6 +452,7 @@ EOF</code></pre>
 <li><code>test_client_disconnect_no_traceback</code>: Start proxy with mock upstream returning 200; send request via raw socket, close socket before reading response; assert stderr has no Traceback, contains &#x27;[proxy] client…</li>
 <li><code>test_trace_write_failure_does_not_duplicate_upstream_request</code>: A trace-write failure inside the retry loop must not be misread as a connection error and re-issue the upstream POST.</li>
 <li><code>test_retry_path_print_failure_does_not_misclassify</code>: A failing print inside the retry loop must not read as a connection error.</li>
+<li><code>test_handler_none_2xx_chat_passthrough</code> (added 2026-12-04): <code>forward_request(..., handler=None)</code> with a 2xx chat-mode JSON response returns the body byte-for-byte untransformed with the upstream Content-Length — pins the route-keyed (not status-keyed) buffered-transform dispatch.</li>
 </ul>
 <h4><code>tests/test_retry_streaming_transport.py</code> — upstream transport</h4>
 <ul>
@@ -722,7 +745,7 @@ EOF</code></pre>
 </ul>
 <h3 id="cat-7">Category 7 — Compatibility Learner</h3>
 
-<p><strong>Scope:</strong> Both learner features — the <code>context_management</code> probe ladder, probation, suppression, and its persistence file, and the <code>reasoning_field</code> credit rule (saturate, drain, edge-switch) with its lock-free rescue.</p>
+<p><strong>Scope:</strong> Three learner features — the two anthropic strip-state features (<code>context_management</code> and <code>late_tool_blocks</code>: the probe ladder, probation, suppression, the persistence file, and the deliberately-generic 400 matcher), and the <code>reasoning_field</code> credit rule (saturate, drain, edge-switch) with its lock-free rescue.</p>
 
 <h4><code>tests/test_compat.py</code> — the _CompatState persistence layer</h4>
 <ul>
@@ -795,6 +818,18 @@ EOF</code></pre>
 <li><code>test_reasoning_rescue_repairs_forwarded_body</code> (added 2026-10-23): The repair contract on the wire — a rescue pass's <em>forwarded body</em> carries the injected field on every assistant message (the real reasoning where available, <code>""</code> otherwise), for both a real field candidate and a <code>"none"</code> candidate.</li>
 <li><code>test_reasoning_switch_params_carried_across_admin</code> (added 2026-10-22): A non-default <code>reasoning_field_switch</code> in the fixture's <code>models.json</code> survives both admin paths — <code>/admin/api/switch</code> and <code>/admin/api/reload</code> keep the effective policy, observable through drain/threshold behaviour — and a reload whose <code>reasoning_field_switch</code> is structurally invalid is refused with a 400 and installs nothing.</li>
 </ul>
+<h4><code>tests/test_compat_late_tools.py</code> — late_tool_blocks feature</h4>
+<ul>
+<li><code>test_late_tool_presence_detection</code>: <code>_late_tool_blocks_present</code> — true for <code>tool_addition</code> or <code>tool_removal</code> in any message role; false for a text-only announcement, string/non-list content, a non-dict body, and a missing <code>messages</code> key.</li>
+<li><code>test_late_tool_complaint_match</code>: the generic-400 matcher accepts the observed DashScope body, rejects the two <code>context_management</code> shapes (message form and structured), status 500/422, an unparseable or empty body, and a body past the nesting limit.</li>
+<li><code>test_late_tool_strip_body</code>: <code>_late_tool_blocks_strip</code> removes both block types and returns the count, keeps the text block and the top-level <code>tools</code> array, drops a message emptied by the removal, preserves <code>thinking</code>/<code>tool_use</code>, and is total on a malformed <code>messages</code> value.</li>
+<li><code>test_late_tool_learn_on_400_stripped_2xx</code>: a generic-400 rejection followed by a 2xx stripped retry learns <code>late_tool_blocks</code>; the next request is stripped pre-emptively (1 upstream call, no announcement block).</li>
+<li><code>test_late_tool_cm_body_routes_to_cm</code>: a body carrying both <code>context_management</code> and a block, when the upstream rejects only <code>context_management</code>, learns that feature (registry-order / single-retry routing; the responder deliberately tolerates the block).</li>
+<li><code>test_late_tool_unconfirmed_400_learns_nothing</code>: a responder that 400s even the stripped retry yields <code>compatibility_rejection_detected</code> but nothing learned — the generic matcher matches; only the confirmation guard withholds learning.</li>
+<li><code>test_late_tool_probe_rejected_strips_retry</code>: after learning, 31 strips then an unstripped probe that is rejected doubles the threshold and serves the client a single stripped retry.</li>
+<li><code>test_late_tool_probe_and_delist</code>: the probation-then-delist cycle for the new feature (a successful probe enters probation; two successes delist it).</li>
+<li><code>test_late_tool_learns_with_learned_cm</code>: the multi-feature regression — with <code>context_management</code> already learned and stripped, an unlearned block riding along is still discovered and learned (the strip decision must fall through to discovery).</li>
+</ul>
 
 
 <h3 id="cat-8">Category 8 — Admin API</h3>
@@ -838,7 +873,7 @@ EOF</code></pre>
 
 <h4><code>tests/test_admin_write.py</code> — write-path invariants, driven in-process</h4>
 <ul>
-<li><code>test_switch_nesting_gate_precedes_key_echo</code> (added 2026-11-03): The 500-level nesting gate answers <em>before</em> the switch branch&#x27;s field validations echo their values — the ordering that makes a container in a per-tier <code>key</code> (and equally in <code>provider</code> or <code>model</code>) safe by construction. Each failure branch formats the <em>raw</em> value — the isinstance test is the branch&#x27;s trigger, not a guard on the format — and <code>str()</code> recurses per nesting level, so a deeply nested container in any of the three would abort the handler with no HTTP response. A filed reviewer finding held the <code>key</code> echo &quot;safe on this interpreter only&quot; (its framing wrongly exempted <code>provider</code>/<code>model</code>) until the same-day nesting gate bounded any wire container to <code>MAX_JSON_NESTING_DEPTH</code> minus its enclosing structure, far inside measured <code>str()</code> headroom — the headroom figure is dated provenance from the landing measurements (41.6× the bound on the interpreter of record; the bound is <code>MAX_JSON_NESTING_DEPTH</code> minus the root/tiers/tier enclosing objects); the test asserts ordering and prints no measurements, so the figure does not re-derive from it. Both branches make the pin non-vacuous, and after the audit&#x27;s deduplication trim the deep half asserts exactly its unique delta — a response <strong>exists</strong> and the body does <strong>not</strong> contain <code>invalid key name</code> (the abort class would have left no response; a reordered or removed gate would surface the echo) — while a shallow <code>key: [&quot;a&quot;]</code> — inside the limit — still echoes <code>invalid key name: [&#x27;a&#x27;]</code>, proving the echo branch is live and sits <em>after</em> the gate. Driven in-process (<code>_drive_post_in_process</code>). The deep body must carry all three required tiers with the deep container last — a one-tier body answers <code>missing tiers</code> once the gate is gone, pointing the pin at the wrong rule (true of both halves — the required-tier check precedes the field loops); the discriminant was measured, not assumed — when the pin landed, the gate was disabled in-process and the same deep body was then answered by the echo, proving the committed assertion&#x27;s failing branch reachable (dated provenance in the plan&#x27;s history). Cross-reference: the gate branch itself is also pinned live-proxy-side by <code>test_nesting_limit_admin_body</code> (<code>test_tier_routing.py</code>), which POSTs a &gt;limit body carried in <code>tiers</code> and asserts the same status/code/message — the two tests share the gate branch and are not independent pins of it; this test adds the container-in-<code>key</code> shape and the ordering assertion (no echo).</li>
+<li><code>test_switch_nesting_gate_precedes_key_echo</code> (added 2026-11-03): The 500-level nesting gate answers <em>before</em> the switch branch&#x27;s field validations echo their values — the ordering that makes a container in a per-tier <code>key</code> (and equally in <code>provider</code> or <code>model</code>) safe by construction. Each failure branch formats the <em>raw</em> value — the isinstance test is the branch&#x27;s trigger, not a guard on the format — and <code>str()</code> recurses per nesting level, so a deeply nested container in any of the three would abort the handler with no HTTP response. A filed reviewer finding held the <code>key</code> echo &quot;safe on this interpreter only&quot; (its framing wrongly exempted <code>provider</code>/<code>model</code>) until the same-day nesting gate bounded any wire container to <code>MAX_JSON_NESTING_DEPTH</code> minus its enclosing structure, far inside measured <code>str()</code> headroom — the headroom figure is dated provenance from the landing measurements (41.6× the bound on the interpreter of record; the bound is <code>MAX_JSON_NESTING_DEPTH</code> minus the root/tiers/tier enclosing objects); the test asserts ordering and prints no measurements, so the figure does not re-derive from it. Both branches make the pin non-vacuous, and after the audit&#x27;s deduplication trim the deep half asserts exactly its unique delta — a response <strong>exists</strong> and the body does <strong>not</strong> contain <code>invalid key name</code> (the abort class would have left no response; a reordered or removed gate would surface the echo) — while a shallow <code>key: [&quot;a&quot;]</code> — inside the limit — still echoes <code>invalid key name: [&#x27;a&#x27;]</code>, proving the echo branch is live and sits <em>after</em> the gate. Driven in-process (<code>_drive_post_in_process</code>). The deep body must carry all three required tiers with the deep container last — a one-tier body answers <code>missing tiers</code> once the gate is gone, pointing the pin at the wrong rule (true of both halves — the required-tier check precedes the field loops); the discriminant was measured, not assumed — when the pin landed, the gate was disabled in-process and the same deep body was then answered by the echo, proving the committed assertion&#x27;s failing branch reachable (dated provenance in the plan&#x27;s history). Cross-reference: the gate branch itself is also pinned live-proxy-side by <code>test_nesting_limit_admin_body</code> (<code>test_nesting_limit.py</code>), which POSTs a &gt;limit body carried in <code>tiers</code> and asserts the same status/code/message — the two tests share the gate branch and are not independent pins of it; this test adds the container-in-<code>key</code> shape and the ordering assertion (no echo).</li>
 <li><code>test_admin_reload_serialize_failure_500</code>: The reload's success body is serialized <em>before</em> anything is installed, so a candidate that decodes yet cannot re-encode answers <code>500</code> with <code>the configuration could not be serialized</code> and the previous mapping stays in force. Driven in-process (<code>object.__new__(srv.ProxyHandler)</code>) with a tier carrying an unknown per-tier key whose value is a <code>set</code> — it passes the membership gate and <code>validate_config</code>, then raises <code>TypeError</code> inside <code>json.dumps</code>, which is the same <code>except Exception</code> a <code>RecursionError</code> reaches without a machine-dependent deep-nesting fixture. Three assertions: the status, the message, and <code>runtime_state._current_config is</code> the poisoned document (identity, not equality, so a rebuilt-equal document cannot pass) with no epoch bump. Against the pre-serialize-first shape the failure escapes <code>do_POST</code> and the test fails outright.</li>
 <li><code>test_admin_reload_serializability_probe_precedes_drain</code>: The reload decides its success body is serializable <em>before</em> pressing the drain — <code>forwarder._drain.drain</code> is shadowed on the singleton with a counting stand-in and the invocation count must stay 0 — so a candidate that decodes but cannot re-encode answers <code>500</code> for free instead of pausing every admission and abandoning retry chains before failing. The poisoned document is the same <code>set</code>-in-a-tier fixture the post-drain guard's test uses; that test (<code>test_admin_reload_serialize_failure_500</code>) pins the second line of defense separately, and this one fails on the pre-probe tree where the same <code>500</code> arrived only after a drain (count 1).</li>
 <li><code>test_admin_switch_rechecks_catalog_after_epoch_move</code>: The switch validates against a catalog snapshot taken before it owns the swap, then re-checks the <em>live</em> catalog in Phase 3 when the epoch moved — otherwise a reload completing in between leaves the switch persisting a tier that Reload refuses. Driven by patching <code>forwarder._drain.drain</code> (the one drain call between the two, instance-attribute shadowing on the singleton), with two cases that make each other meaningful: a catalog that lost the model during the drain must answer <code>400</code> naming tier, model and provider with <code>config.json</code> untouched and no epoch bump of its own; an epoch move whose catalog still lists the model must answer <code>200</code> and persist the tier. A gate that refused whenever the epoch moved passes the first and fails the second, and would be wrong — nothing about a catalog that still lists the model is stale.</li>
@@ -1419,6 +1454,6 @@ counted.</p>
       that the full suite passes with a live proxy running.</li>
 </ol>
 
-<footer>Last updated: 2026-11-17</footer>
+<footer>Last updated: 2026-12-05</footer>
 </body>
 </html>

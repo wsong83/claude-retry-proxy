@@ -1,6 +1,8 @@
 """Disconnect and failure-classification tests: client disconnects without
-tracebacks, trace-write failure not duplicating the upstream request, and
-retry-path stderr writes not misclassified as connection errors."""
+tracebacks, trace-write failure not duplicating the upstream request,
+retry-path stderr writes not misclassified as connection errors, and the
+handler-None 2xx passthrough pin for the response-handling fall-through
+route."""
 
 import http
 import json
@@ -253,8 +255,8 @@ def _oversized_json_responder(info):
     """200 anthropic-shape JSON, deliberately larger than the 1024-byte cap.
 
     Exceeding PROXY_MAX_RESPONSE_SIZE is what makes the in-loop
-    `response_size_cap_exceeded` log_trace (in `forwarder._forward_core`) fire
-    on an otherwise successful response.
+    `response_size_cap_exceeded` log_trace (in `response_handling._buffer_capped`,
+    called from `_handle_response`) fire on an otherwise successful response.
     """
     payload = json.dumps({
         "id": "msg_big",
@@ -274,7 +276,8 @@ def test_trace_write_failure_does_not_duplicate_upstream_request():
     connection error and re-issue the upstream POST.
 
     The response-size cap is what puts a log_trace call inside the retry loop's
-    `try`: the body exceeds PROXY_MAX_RESPONSE_SIZE, so the cap event is traced
+    `try` (`response_handling._buffer_capped`, called from `_handle_response`):
+    the body exceeds PROXY_MAX_RESPONSE_SIZE, so the cap event is traced
     and the truncated body is returned. With the trace path blocked at runtime,
     that call is exactly what `except (socket.error, ConnectionError, OSError)`
     would have swallowed pre-fix — backing off and sending the POST upstream a
@@ -421,10 +424,123 @@ def test_retry_path_print_failure_does_not_misclassify():
         shutil.rmtree(root, ignore_errors=True)
 
 
+_CHAT_COMPLETION_BODY = json.dumps({
+    "id": "chatcmpl-fallthrough",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4o",
+    "choices": [{"index": 0,
+                 "message": {"role": "assistant", "content": "Hello"},
+                 "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+}).encode()
+
+
+def _chat_completion_responder(info):
+    """200 OpenAI chat-completion JSON.
+
+    Chat mode's `_chat_to_anthropic` would map this into an Anthropic Messages
+    body — different keys, different length — so a byte-for-byte comparison
+    against the returned body detects any transform on the handler-None route.
+    """
+    return 200, "application/json", _CHAT_COMPLETION_BODY
+
+
+def test_handler_none_2xx_chat_passthrough():
+    """forward_request(..., handler=None) returns a 2xx chat-mode JSON body
+    byte-for-byte untransformed.
+
+    The fall-through route in response_handling.py serves non-2xx bodies AND
+    handler-None 2xx bodies: with no handler there is nothing to stream to, so
+    the upstream body is buffered and handed back as received. Only
+    anthropic-mode JSON is model-rewritten there; chat/response bodies must
+    never run `_chat_to_anthropic` / `_response_to_anthropic` on this route.
+    Pins that the shared buffered-transform policy dispatches on the ROUTE, not
+    the status alone — a status-keyed merge would transform a handler-None 2xx
+    body that today passes through untouched.
+    """
+    print("\n--- Test: handler=None 2xx chat-mode passthrough ---")
+
+    import claude_retry_proxy.server as srv
+    import claude_retry_proxy.runtime_state as runtime_state
+    from claude_retry_proxy import sinks
+
+    upstream_port = find_free_port()
+    reqs = []
+    mock_server = _start_mode_mock_upstream(
+        upstream_port, reqs, _chat_completion_responder)
+    # The mock owns the port it actually bound; the URL below follows it.
+    upstream_port = mock_server.server_address[1]
+    root = tempfile.mkdtemp(prefix="proxy_fallthrough_")
+    # The sinks hold their own path, so the redirection goes through
+    # configure(); assigning server.PROXY_TRACE_FILE would be inert here.
+    prev_trace_path = sinks._trace._path
+    prev_state_path = sinks._state._path
+    saved = (runtime_state._current_config, runtime_state._vendors)
+    try:
+        sinks.configure(trace_path=os.path.join(root, "trace.jsonl"),
+                        state_path=os.path.join(root, "state.json"))
+        runtime_state._current_config = {
+            "tiers": _mode_tiers(),
+            "models": {"p": ["claude-haiku-4-5", "claude-sonnet-5",
+                             "claude-opus-5"]},
+        }
+        runtime_state._vendors = {
+            "p": {"url": "http://127.0.0.1:{}".format(upstream_port),
+                  "key": "K", "mode": "chat"}}
+        srv._compat_validate_constants()
+        srv._load_compat_state()
+
+        body = json.dumps({
+            "model": "sonnet",
+            "messages": [{"role": "user", "content": "hi"}],
+        }).encode()
+        result = srv.forward_request(
+            "POST", "/v1/messages", {"content-type": "application/json"},
+            body, None, "fallthrough-1")
+        status, resp_headers, resp_body = result[0], result[1], result[2]
+
+        if status == 200:
+            pass_("handler=None 2xx request returns 200")
+        else:
+            fail("expected 200, got {} ({!r})".format(status, resp_body[:200]))
+
+        if resp_body == _CHAT_COMPLETION_BODY:
+            pass_("2xx chat-mode body passes through byte-for-byte "
+                  "(no _chat_to_anthropic mapping)")
+        else:
+            fail("handler=None 2xx chat-mode body was transformed: expected "
+                 "{!r}, got {!r}".format(_CHAT_COMPLETION_BODY[:200],
+                                         resp_body[:200]))
+
+        # Case-insensitive like the dispatch itself: the upstream's own
+        # Content-Length must survive unchanged. A transformed body gets a
+        # synthesized length, so this fails alongside the byte comparison.
+        cl = {k.lower(): v for k, v in resp_headers.items()}.get(
+            "content-length")
+        if cl == str(len(_CHAT_COMPLETION_BODY)):
+            pass_("Content-Length still names the upstream body length "
+                  "(no synthesized length)")
+        else:
+            fail("Content-Length is {!r}, expected the upstream {!r} — a "
+                 "rewrite synthesized a new length".format(
+                     cl, str(len(_CHAT_COMPLETION_BODY))))
+    finally:
+        (runtime_state._current_config, runtime_state._vendors) = saved
+        sinks.configure(trace_path=prev_trace_path, state_path=prev_state_path)
+        try:
+            mock_server.shutdown()
+            mock_server.server_close()
+        except Exception:
+            pass
+        shutil.rmtree(root, ignore_errors=True)
+
+
 ALL_TESTS = [
     ("client-disconnect-no-traceback", test_client_disconnect_no_traceback),
     ("trace-write-failure-does-not-duplicate-upstream-request", test_trace_write_failure_does_not_duplicate_upstream_request),
     ("retry-path-print-failure-does-not-misclassify", test_retry_path_print_failure_does_not_misclassify),
+    ("handler-none-2xx-chat-passthrough", test_handler_none_2xx_chat_passthrough),
 ]
 
 

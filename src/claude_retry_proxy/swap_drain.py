@@ -15,6 +15,7 @@ import threading
 import time
 
 from .error_body import _error_body
+from .forward_result import ForwardResult
 from .settings import SETTINGS
 from .sinks import log_trace
 
@@ -299,11 +300,11 @@ def _swap_abort_tuple(request_id, total_start, retries, tier, provider_name,
                       actual_model):
     """The retryable give-up result for a request evicted by a config swap.
 
-    Mirrors the 429/503 give-up return-tuple shape exactly (nine elements,
-    empty headers, no streamed body), so do_POST's streamed flag and
-    _send_response handle it identically.
+    Returns the ForwardResult the 429/503 give-up path uses (empty headers,
+    no streamed body), so do_POST's streamed flag and _send_response handle
+    it identically.
     """
-    return (503, {}, _error_body(
+    return ForwardResult(503, {}, _error_body(
         "api_error", "config_swap_restart",
         "config swap in progress: this request was restarted; the client should retry",
         request_id),

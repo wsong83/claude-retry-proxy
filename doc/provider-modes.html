@@ -10,7 +10,7 @@
 
 <h1>Provider Modes<span class="sub">anthropic, chat, and response — and what each one rewrites</span></h1>
 
-<p><strong>Last updated:</strong> 2026-11-17</p>
+<p><strong>Last updated:</strong> 2026-11-29</p>
 
 <p>The proxy speaks Anthropic Messages to its clients. What it speaks <em>upstream</em> is
 configurable per provider, because not every provider implements the Anthropic API. A
@@ -131,6 +131,7 @@ records a <code>transform_failure</code> event — so a transform bug degrades t
 <tr><td><code>redacted_thinking</code> blocks</td><td><strong>dropped and counted</strong> in <code>content_block_dropped</code>, exactly as in response mode — the payload is opaque encrypted material with no chat-completions representation, and no text is fabricated for it. Field presence on such a turn is preserved by the always-present pass (<code>""</code>) <em>when the policy is active</em> — the <code>"always"</code> flag, a rescue pass, or a <code>reasoning_roundtrip</code> pair; with only a learned selection the turn forwards no reasoning field at all, and the <code>reasoning_field</code> rescue is the backstop (see <a href="compatibility.html#reasoning-field">compatibility.html</a>). A real <code>thinking</code> block on the same turn is echoed as before, regardless of block order. Every request that drops one or more <code>redacted_thinking</code> blocks emits the <code>redacted_thinking_detected</code> event with the episode's facts</td></tr>
 <tr><td><code>image</code></td><td>an OpenAI <code>image_url</code> part when the source is a valid base64 (<code>data:&lt;media_type&gt;;base64,&lt;data&gt;</code> URI) or url (verbatim); inconvertible — including the Files-API <code>file</code> source — is stripped and counted. The message becomes a parts array (merged text part first, images in block order) exactly when a valid image survives; text-only messages keep the string shape. See <a href="#image-content-blocks">Image content blocks</a></td></tr>
 <tr><td>unknown blocks</td><td><strong>stripped</strong></td></tr>
+<tr><td>messages whose role is neither <code>user</code> nor <code>assistant</code></td><td>the client's mid-conversation <code>system</code> announcements arrive this way, with a content <em>list</em>; the message is rebuilt with that role and only its <code>text</code> blocks joined — every other block, including Anthropic-only types such as <code>tool_addition</code>, is stripped and counted. Forwarding the list verbatim leaked those block types onto the chat wire, where upstreams reject them (<code>422</code>, unknown content-part variant)</td></tr>
 <tr><td><code>tool_use</code></td><td><code>tool_calls</code>, with the input dict-validated</td></tr>
 <tr><td><code>tool_result</code></td><td>a <code>role: "tool"</code> message, paired by <code>tool_use_id</code>; image blocks inside its <code>content</code> become <code>image_url</code> parts on the <em>following</em> user message (OpenAI <code>role:tool</code> messages cannot carry images), independently of pairing</td></tr>
 <tr><td><code>cache_control</code> on kept blocks</td><td>stripped; one coalesced <code>cache_control_stripped</code> event per request</td></tr>
@@ -779,13 +780,18 @@ dropped response.</p>
 <h2 id="compat-retry">Compatibility retry</h2>
 
 <p>A behaviour layered over the retry loop: the learner can change what the proxy sends, and
-learn per <code>(provider, mode, model)</code> so that later requests act pre-emptively. Two
-features are registered, each scoped to one endpoint mode — so each runs in the mode whose
-transform it belongs to, and neither runs in response mode:</p>
+learn per <code>(provider, mode, model)</code> so that later requests act pre-emptively. Three
+features are registered. A mode may host more than one — <code>context_management</code> and
+<code>late_tool_blocks</code> both run in <strong>anthropic</strong> mode, dispatched in registry
+order — and none runs in response mode:</p>
 
 <ul>
   <li><code>context_management</code> (<strong>anthropic</strong> mode) — stripped from a request
       after an upstream rejects it, then re-tested periodically to see whether support arrived.</li>
+  <li><code>late_tool_blocks</code> (<strong>anthropic</strong> mode) — the client's
+      mid-conversation tool-announcement blocks (<code>tool_addition</code> /
+      <code>tool_removal</code>) stripped after a confirmed rejection, on the same
+      learn/probe/delist state machine.</li>
   <li><code>reasoning_field</code> (<strong>chat</strong> mode) — the reasoning-echo field
       (<code>reasoning_content</code>, <code>reasoning</code>, or none) learned from upstream
       complaints, defaulting to none.</li>
@@ -798,14 +804,16 @@ transform it belongs to, and neither runs in response mode:</p>
       property, not a property of the learner.</li>
   <li><code>count_tokens</code> is excluded.</li>
   <li>Each feature declares its own retry budget, so the attempt count is not one global figure:
-      <code>context_management</code> retries a <strong>single</strong> time, with the stripped
-      variant derived from the original client body and re-sent through the normal forward path
-      — one upstream attempt, but a fresh transform pass. <code>reasoning_field</code>
+      <code>context_management</code> and <code>late_tool_blocks</code> each retry a
+      <strong>single</strong> time, with the stripped variant derived from the outbound body (the
+      bytes actually sent, so other learned strips are preserved) and re-sent through the normal
+      forward path — one upstream attempt, but a fresh transform pass. <code>reasoning_field</code>
       <strong>rescues</strong>: up to <strong>two</strong> further candidate passes after
       attempt 1, cycled from the selection attempt 1 sent, each emitting a
       <code>reasoning_rescue</code> event.</li>
-  <li>Only <code>context_management</code> holds a retry lock, acquired non-blockingly: at most
-      one probe runs proxy-wide, and a request that cannot take that lock strips rather than
+  <li>The two anthropic strip-state features (<code>context_management</code>,
+      <code>late_tool_blocks</code>) share a retry lock, acquired non-blockingly: at most one probe
+      runs proxy-wide across both, and a request that cannot take that lock strips rather than
       probes. The <code>reasoning_field</code> rescue is lock-free and takes no key, so
       concurrent complainers are all served rather than one being silently denied.</li>
 </ul>
@@ -814,6 +822,6 @@ transform it belongs to, and neither runs in response mode:</p>
 <a href="compatibility.html">compatibility.html</a>, as is the
 <a href="compatibility.html#reasoning-field">reasoning-field selection</a>.</p>
 
-<footer>Last updated: 2026-11-17</footer>
+<footer>Last updated: 2026-11-29</footer>
 </body>
 </html>

@@ -49,6 +49,8 @@ from test_compat_retry import ALL_TESTS as RETRY_TESTS
 
 from test_compat_reasoning import ALL_TESTS as REASONING_TESTS
 
+from test_compat_late_tools import ALL_TESTS as LATE_TOOLS_TESTS
+
 
 # The persisted schema is per-feature: one shared envelope plus each
 # descriptor's own field set. The reasoning entry adds exactly `selection`;
@@ -63,6 +65,9 @@ ALLOWED_STATE_KEYS_BY_FEATURE = {
         "state", "threshold", "strip_counter", "probation_successes",
     },
     "reasoning_field": ENVELOPE_STATE_KEYS | {"selection"},
+    "late_tool_blocks": ENVELOPE_STATE_KEYS | {
+        "state", "threshold", "strip_counter", "probation_successes",
+    },
 }
 
 
@@ -174,6 +179,11 @@ VALID_ENTRY_BODIES = {
     "reasoning_field": {
         "provider": "p", "mode": "chat", "actual_model": "m",
         "feature": "reasoning_field", "selection": "reasoning_content",
+    },
+    "late_tool_blocks": {
+        "provider": "p", "mode": "anthropic", "actual_model": "m",
+        "feature": "late_tool_blocks", "state": "unsupported",
+        "threshold": 32, "strip_counter": 0, "probation_successes": 0,
     },
 }
 
@@ -994,7 +1004,7 @@ ALL_TESTS = [
     ("compat-normalize-threshold-ladder", test_compat_normalize_threshold_ladder),
     ("compat-temp-file-cleanup", test_compat_temp_file_cleanup),
     ("compat-field-stripped-trace-accuracy", test_compat_field_stripped_trace_accuracy),
-] + CM_TESTS + POLICY_TESTS + RETRY_TESTS + REASONING_TESTS
+] + CM_TESTS + POLICY_TESTS + RETRY_TESTS + REASONING_TESTS + LATE_TOOLS_TESTS
 
 
 if __name__ == "__main__":

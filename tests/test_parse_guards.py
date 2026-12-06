@@ -9,8 +9,8 @@ inheritance:
     RecursionError         deep nesting   (a RuntimeError, not a ValueError)
 
 A guard naming only `json.JSONDecodeError` therefore lets the other two escape.
-That is not hypothetical: `test_tier_routing.py::test_deep_nested_body_invalid_json`
-records the same defect being found and fixed once on the client-body path, and
+That is not hypothetical: `test_nesting_limit.py::test_nesting_limit_client_body`
+now covers the client-body path end to end (the 2026-10-25 rewrite), and
 further sites were left narrow afterwards. Naming exception classes one at a time
 is what produced both rounds, so the durable rule is TOTALITY — every parse sits
 in a `try` with a total handler — checked here by `try`-ENCLOSURE, never by
@@ -321,7 +321,7 @@ def test_parse_guards_totality():
     `try` body holds the parse and nothing else unrelated — a widened try that
     swallowed unrelated logic would still pass here, which is why the plan's
     per-site body review stays a code-review obligation. It also does not
-    subsume the behavioural client-body path: `test_deep_nested_body_invalid_json`
+    subsume the behavioural client-body path: `test_nesting_limit_client_body`
     drives a real proxy and still covers that end to end.
     """
     print("\n--- Test: Parse Guards Are Total ---")

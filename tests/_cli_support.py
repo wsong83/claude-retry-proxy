@@ -1,7 +1,8 @@
 """Shared helpers for the CLI test modules: the tiers/vendors config
-fixture and the post-exit stderr drain, consumed across the stop,
-startup, and port files. Not a test module — no ALL_TESTS and no
-__main__ footer (plan 2026-11-28-partition-cli)."""
+fixture (consumed by the stop, startup, and port files) and the
+post-exit stderr drain (consumed by the startup and port files). Not a
+test module — no ALL_TESTS and no __main__ footer
+(plan 2026-11-28-partition-cli)."""
 
 import subprocess
 from _harness import _read_child_stderr
@@ -52,5 +53,3 @@ def _sink_tiers_and_vendors(upstream_port, mode="anthropic"):
                           "key": "test-api-key", "mode": mode}
     }
     return tiers, vendors
-
-

@@ -930,6 +930,53 @@ def test_anthropic_to_chat_messages_null_user_content():
         pass_("null user content -> ''")
 
 
+def test_anthropic_to_chat_messages_mid_conversation_system():
+    """A mid-conversation role:"system" message converts to text-only.
+
+    The client announces newly available deferred tools as a role:"system"
+    message whose content list carries a text block plus Anthropic-only
+    `tool_addition` blocks. Forwarding that list verbatim put the block type
+    on the chat wire and upstreams rejected the request 422 (unknown variant).
+    Only the text survives; the block is dropped and counted.
+    """
+    print("\n--- Test: Anthropic To Chat Messages Mid-Conversation System ---")
+    fn = _require_server_func("_transform_anthropic_messages_to_chat")
+    if fn is None:
+        return
+    rid = "T-" + uuid.uuid4().hex[:8]
+    messages = [
+        {"role": "user", "content": "hello"},
+        {"role": "system", "content": [
+            {"type": "text", "text": "The following tools just became available and are ready to use:\nmcp__x__y"},
+            {"type": "tool_addition", "tool": {
+                "type": "tool_definition",
+                "definition": {"name": "mcp__x__y", "input_schema": {"type": "object"}}}},
+        ]},
+        {"role": "user", "content": "continue"},
+    ]
+    out = fn(messages, request_id=rid, mode="chat", provider="p", tier="sonnet")
+    expected = [
+        {"role": "user", "content": "hello"},
+        {"role": "system", "content": "The following tools just became available and are ready to use:\nmcp__x__y"},
+        {"role": "user", "content": "continue"},
+    ]
+    if out != expected:
+        fail("mid-conversation system message must forward text only, got "
+             "{!r}".format(out))
+        return
+    if "tool_addition" in str(out):
+        fail("tool_addition leaked into the chat wire: {!r}".format(out))
+        return
+    evs = _trace_events_for_request(rid)
+    dropped = [e for e in evs if e.get("event") == "content_block_dropped"]
+    counts = (dropped[0].get("dropped_counts") or {}) if dropped else {}
+    if counts.get("unknown") != 1:
+        fail("tool_addition must count in dropped.unknown, got "
+             "{!r}".format(counts))
+        return
+    pass_("mid-conversation system message -> text-only; tool_addition dropped")
+
+
 ALL_TESTS = [
     ("anthropic-to-chat-messages-transform", test_anthropic_to_chat_messages_transform),
     ("anthropic-to-chat-messages-thinking-stripped", test_anthropic_to_chat_messages_thinking_stripped),
@@ -948,6 +995,7 @@ ALL_TESTS = [
     ("anthropic-to-chat-messages-non-list-guarded", test_anthropic_to_chat_messages_non_list_guarded),
     ("anthropic-to-chat-messages-non-dict-entries-skipped", test_anthropic_to_chat_messages_non_dict_entries_skipped),
     ("anthropic-to-chat-messages-null-user-content", test_anthropic_to_chat_messages_null_user_content),
+    ("anthropic-to-chat-messages-mid-conversation-system", test_anthropic_to_chat_messages_mid_conversation_system),
 ] + TOOLS_TESTS + PATTERNS_TESTS + CHAT_TO_ANTHROPIC_TESTS + IMAGES_TESTS
 
 
