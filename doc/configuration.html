@@ -433,9 +433,20 @@ is absent both processes honor the same variable.</p>
         It also bounds the <strong>inbound request-body read</strong> on both server-facing
         sites (the main <code>do_POST</code> path and the admin switch branch): armed around the
         read only — a per-read-gap bound, never a total deadline — and a peer that sends no byte
-        within it is answered <code>408 inbound_body_timeout</code>. Residuals: a slow-drip
+        within it is answered <code>408 inbound_body_timeout</code>. It also bounds the
+        <strong>request-line/header read</strong> that precedes the body:
+        <code>ProxyHandler.setup</code> wraps the inbound rfile (<code>arm_inbound_reads</code>),
+        so every inbound read on the connection — request line, headers, declared body —
+        carries the same per-read-gap bound; one request per connection (the proxy never sets
+        <code>protocol_version</code>, i.e. HTTP/1.0, so stdlib's keep-alive branch never runs
+        and there is no idle read to bound). A header-phase timeout emits an
+        <code>inbound_header_timeout</code> trace event and the connection closes without an
+        HTTP answer (no request line exists to answer with). Residuals: a slow-drip
         client delivering one byte per gap, and concurrent stalled connections, stay uncapped —
-        the bound narrows the stall class, it does not close it. A streamed response silent
+        the bound narrows the stall class, it does not close it; the response-write direction is
+        deliberately unarmed (arming writes is the rejected class-level-timeout shape — a client
+        that stops reading a large response still pins its writer), and there is no thread cap.
+        A streamed response silent
         longer than this ends at its next read boundary; a stream silent at a config-swap press
         wakes there too and dies retryably. A blank or out-of-range value falls back to
         <code>120</code>. Read at startup. See

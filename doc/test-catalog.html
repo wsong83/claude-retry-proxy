@@ -242,7 +242,7 @@ not carried — recount on demand with the command above, or read the aggregator
 <tr><td><code>test_error_envelopes.py</code></td>
     <td>Request-entry rejection shapes and the error envelope conformance pins</td></tr>
 <tr><td><code>test_inbound_read.py</code></td>
-    <td>The bounded inbound-body read: the helper's socketpair unit contract and real-socket 408 pins on both read sites (main-path envelope, admin flat pair) with post-timeout health checks and a flowing-body control — see <a href="architecture.html#request-path">architecture.html#request-path</a></td></tr>
+    <td>The bounded inbound reads: the body-read helper's socketpair unit contract, the inbound read-wrapper unit cases, and real-socket 408/stall pins on both read sites plus header-phase stall releases (silent connect, partial request line, single-request pin, concurrent connects) with post-timeout health checks and flowing controls — see <a href="architecture.html#request-path">architecture.html#request-path</a></td></tr>
 <tr><td><code>test_nesting_limit.py</code></td>
     <td>The nesting-limit guard across the client, upstream, SSE, transform, capture, and admin sites</td></tr>
 <tr><td><code>test_nesting.py</code></td>
@@ -302,7 +302,7 @@ not carried — recount on demand with the command above, or read the aggregator
     <td><strong>Not a test module.</strong> The aggregator and CLI entry point.</td></tr>
 </table>
 
-<!-- BEGIN per-test inventory (generated 2026-09-16; extended 2026-10-06, 2026-10-25, 2026-10-26, 2026-11-14, 2026-11-26) -->
+<!-- BEGIN per-test inventory (generated 2026-09-16; extended 2026-10-06, 2026-10-25, 2026-10-26, 2026-11-14, 2026-11-26, 2026-12-08) -->
 <h2 id="per-test">Per-Test Descriptions</h2>
 
 <p>Every test in the suite, grouped by the area it exercises. Use it to find which
@@ -410,7 +410,7 @@ EOF</code></pre>
 
 <h3 id="cat-2">Category 2 — Retry, Streaming, and Size Caps</h3>
 
-<p><strong>Scope:</strong> The retry ladder, the streaming and buffered response paths, the body/response size limits that cut them short, and the bounded inbound body read.</p>
+<p><strong>Scope:</strong> The retry ladder, the streaming and buffered response paths, the body/response size limits that cut them short, and the bounded inbound reads (request line, headers, and declared body).</p>
 
 <h4><code>tests/test_retry_streaming.py</code> — retry backoff and exhaustion envelopes</h4>
 <ul>
@@ -470,12 +470,15 @@ EOF</code></pre>
 <li><code>test_crlf_header_filter</code>: In-process unit test of _crlf_safe: clean headers pass through; a header VALUE containing CR/LF is omitted; a header NAME containing CR/LF is omitted; None → {}; a mixed…</li>
 </ul>
 
-<h4><code>tests/test_inbound_read.py</code> — the bounded inbound body read (added 2026-12-08)</h4>
+<h4><code>tests/test_inbound_read.py</code> — the bounded inbound reads (added 2026-12-08)</h4>
 <ul>
 <li>Socketpair unit cases for <code>read_body_bounded</code>: a zero/negative length short-circuits to <code>b&quot;&quot;</code> without arming any timeout; a prompt body is returned whole with the previous socket timeout restored; a stalled read returns <code>None</code> within the armed bound and still restores; a pre-set socket timeout survives a successful read unchanged; a partial-then-stall body returns <code>None</code> (the partial data is discarded — the caller answers 408); a peer FIN yields the short read as bytes, not <code>None</code> — FIN stays the caller&#x27;s body-parse problem, unchanged from the unbounded read.</li>
 <li>Main-path stall (spawned proxy, <code>PROXY_READ_TIMEOUT</code> at its validation floor): complete headers with a legal Content-Length and no body bytes → <code>408</code> <code>api_error</code>/<code>inbound_body_timeout</code> envelope carrying a request_id, one tier-less <code>request</code> trace entry with the measured total latency, then the proxy answers a normal request with 200 — the worker was released, not wedged.</li>
 <li>Admin-path stall (same shape against <code>/admin/api/switch</code> with a valid Origin): <code>408</code> flat <code>{&quot;error&quot;, &quot;code&quot;}</code> pair with <code>inbound_body_timeout</code> and the literal message, a metadata-light trace entry carrying the request_id, then a valid switch succeeds — the admin surface stays live.</li>
 <li>Flowing-body control: a body delivered in chunks inside the window completes normally end to end (200; the upstream receives the reassembled body with the tier&#x27;s provider model) — the bound does not trip honest clients.</li>
+<li>Read-wrapper unit cases (socketpair): a silent peer&#x27;s <code>readline</code> raises <code>TimeoutError</code> with exactly one <code>inbound_header_timeout</code> event (peer, read, timeout_sec; no request_id) and the connection timeout restored; a flowing line returns with no event; bytes buffered before the read are served without tripping the bound; a restore failure never masks either read outcome (a successful read still returns its bytes, a timed-out read still raises); <code>__getattr__</code> delegates to the inner reader (close/closed) and a missing slot raises <code>AttributeError</code> without recursion; a mid-read TCP RST propagates unchanged with no event; and the nesting case drives <code>read_body_bounded</code> over the wrapped rfile — the wrapper&#x27;s event is suppressed inside the body window, whose 408 accounting stays single.</li>
+<li>Header-phase stall releases (spawned proxy, bound at its validation floor): a silent connect and a partial request line each close (EOF) within a generous ceiling, each with one <code>inbound_header_timeout</code> event and a following normal request answered 200 — the pinned worker was released, not wedged; three concurrent silent connects all release independently, one event each.</li>
+<li>Single-request-per-connection pin: a complete minimal POST sent with <code>Connection: keep-alive</code> is answered (a fast 400) and the connection closes promptly — well under the bound, no timeout event — pinning the HTTP/1.0 one-request-per-connection semantics the wrapper&#x27;s suppression rule relies on; a future keep-alive enable must be a deliberate, separately audited decision.</li>
 </ul>
 
 <h3 id="cat-3">Category 3 — Mode Dispatch</h3>

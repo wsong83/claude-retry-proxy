@@ -776,7 +776,7 @@ All six Issue Log rows: `hanging-proxy-probe-failure-process-leak`, `admin-body-
 
 ### Deferred issues (enumerated — not this plan's rows, still open by design)
 
-- **`inbound-header-read-unbounded`** ([defer-issue record](../reports/defer-issue-inbound-header-read-unbounded.json), filed 2026-12-08): the request-line/header read inside `BaseHTTPRequestHandler.handle_one_request` is unbounded — a bare TCP connect that sends no bytes pins a worker before `do_POST`. Distinct arming window; related to this plan's subject, deliberately not adopted.
+- **`inbound-header-read-unbounded`** ([defer-issue record](../reports/defer-issue-inbound-header-read-unbounded.json), filed 2026-12-08): ~~the request-line/header read inside `BaseHTTPRequestHandler.handle_one_request` is unbounded — a bare TCP connect that sends no bytes pins a worker before `do_POST`~~. Resolved 2026-12-08 by plan 2026-12-08-inbound-header-read-bound: the `arm_inbound_reads` rfile wrapper installed by `ProxyHandler.setup` bounds the request-line/header phase at `PROXY_READ_TIMEOUT` (per-read-gap), closing without an HTTP answer with one `inbound_header_timeout` event; tester-verified (586/586), review 0 Critical. Distinct arming window; related to this plan's subject, deliberately not adopted.
 - **`parse-guards-stale-test-ref`** ([defer-issue record](../reports/defer-issue-parse-guards-stale-test-ref.json)): verified FIXED at HEAD (partition commit cddfcc1 rewrote both stale references); NOT adopted here — its verified-fixed retirement rides the user-executed hand-off.
 
 ### Known caveats

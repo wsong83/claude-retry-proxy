@@ -24,6 +24,9 @@ decided <em>during</em> the read — the declared body never fully arrived; both
 it, the admin switch branch included), the oversized-body 413, the nesting-limit 400, and the
 pre-routing 400s for an
 unrecognised model, method or path, each with the shape noted under the entry schema above.
+The header-phase timeout — a stall on the request line or headers, before any request exists —
+writes no <code>request</code> entry at all: only the <code>inbound_header_timeout</code> event
+below.
 Over-deep <em>upstream</em>
 payloads are not rejections at all — they are forwarded or skipped, with a
 <code>nesting_limit_exceeded</code> event.</p>
@@ -135,6 +138,18 @@ are the complete set the proxy can write.</p>
 <table>
 <tr><th>Event</th><th>When</th></tr>
 <tr><td><code>request</code></td><td>one per completed request</td></tr>
+<tr><td><code>inbound_header_timeout</code></td>
+    <td>an inbound read on the request line or headers timed out at <code>PROXY_READ_TIMEOUT</code>
+    and the connection was closed without an HTTP answer — there is no request line to answer
+    with (added 2026-12-08; the wrapper installed by <code>ProxyHandler.setup</code>, see
+    <a href="architecture.html#request-path">architecture.html#request-path</a>). Carries
+    <code>peer</code> (the socket-derived client address), <code>read</code>
+    (<code>readline</code> or <code>read</code>) and <code>timeout_sec</code>; no
+    <code>request_id</code> — no request exists yet. Emitted only when no inner bounded window
+    was active: a stall inside the declared-body window is counted once by the body path's 408
+    <code>request</code> entry, not twice. A standard lifecycle event, not gated by
+    <code>--all</code>; <code>peer</code> is socket-derived, and the event carries no request
+    body, header, or exception text</td></tr>
 <tr><td><code>proxy_start</code> / <code>proxy_ready</code> / <code>proxy_stop</code></td><td>process lifecycle — see above</td></tr>
 <tr><td><code>retry</code></td><td>a retry was scheduled. Carries <code>attempt</code>,
     <code>delay_s</code>, and a <code>reason</code> of <code>"429"</code>, <code>"503"</code>, or

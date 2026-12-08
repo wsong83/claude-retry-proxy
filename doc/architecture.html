@@ -42,7 +42,7 @@ where the request should go and what it should look like when it gets there.</p>
   <div class="overview-card"><div class="num">11</div><div class="label">max attempts (default)</div></div>
   <div class="overview-card"><div class="num">30s</div><div class="label">backoff cap (default)</div></div>
   <div class="overview-card"><div class="num">30s</div><div class="label">swap silence budget</div></div>
-  <div class="overview-card"><div class="num">120s</div><div class="label">read timeout — upstream stall + inbound body</div></div>
+  <div class="overview-card"><div class="num">120s</div><div class="label">read timeout — upstream stall + inbound reads</div></div>
 </div>
 
 <h2 id="request-path">The request path</h2>
@@ -61,11 +61,26 @@ runs in <code>ChatSSEHandlerMixin</code> in
 inherits (2026-11-17 chat-SSE extraction).</p>
 
 <div class="step-box info">
-<div class="step-label">Step 0 — Read the body (bounded)</div>
+<div class="step-label">Step 0 — Read the request line, headers, and body (bounded)</div>
+<p>Every inbound read on the connection carries the per-read-gap bound at
+<code>PROXY_READ_TIMEOUT</code>. <code>ProxyHandler.setup</code> wraps the inbound rfile
+itself (<code>arm_inbound_reads</code> in
+<code>src/claude_retry_proxy/inbound_read.py</code>), so the request-line and header reads
+stdlib performs before <code>do_POST</code> runs — <code>handle_one_request</code>'s
+<code>readline</code> and <code>parse_headers</code>' line-by-line reads — are bounded the
+same way as the body. The header phase has no HTTP surface to answer with (no request line
+exists yet), so its timeout is not converted: it propagates verbatim into stdlib's own
+<code>except TimeoutError</code>, which closes the connection, while the wrapper emits an
+<code>inbound_header_timeout</code> trace event — suppressed when an inner bounded window is
+active, so a body-window stall is counted once by the body path's 408 entry, not twice. One
+request per connection — the proxy never sets <code>protocol_version</code> (HTTP/1.0) and
+stdlib's keep-alive branch requires HTTP/1.1 — so request line, headers, and declared body
+are the only inbound reads a connection ever performs. Writes never pass through the wrapper,
+so response writes and SSE streaming on the connection keep their blocking behaviour.</p>
 <p>After the <code>Content-Length</code> header parses and passes the size cap, the declared
 body is read through <code>read_body_bounded</code>
 (<code>src/claude_retry_proxy/inbound_read.py</code>): the socket timeout is armed around the
-read <em>only</em> — a per-read-gap bound at <code>PROXY_READ_TIMEOUT</code>, never a total
+read <em>only</em> — a per-read-gap bound, never a total
 deadline — and the previous timeout is restored in every outcome, so response writes and SSE
 streaming on the same connection keep their blocking behaviour. A peer that delivers no byte
 within the bound is answered <code>408 inbound_body_timeout</code> and the worker thread is
@@ -74,8 +89,13 @@ unchanged. Bytes already buffered are served without touching the socket, so an 
 can never trip the bound. Residuals, deliberate: a slow-drip client delivering one byte per gap
 pins the thread for up to <code>content_length × read_timeout</code>, and concurrent stalled
 connections are uncapped — the bound narrows the stall class; it does not close it (the
-structural limit is the thread-per-connection model). The request-line/header read
-<em>before</em> this point is not bounded. The admin switch branch answers the same condition
+structural limit is the thread-per-connection model). The response-write direction is
+deliberately unarmed too (folded 2026-12-08, not fixed): a client that stops reading a large
+response while holding the connection blocks <code>wfile.write</code>/<code>sendall</code>
+forever — arming writes would be the handler-class-level timeout shape, rejected because it
+would arm every socket operation for the connection's life, next to the
+<code>_DISCONNECT_ERRORS</code> misread-retry trap. The admin switch branch answers the same
+condition
 with its flat <code>{"error", "code"}</code> shape — see
 <a href="operations.html#admin">operations.html#admin</a>.</p>
 </div>

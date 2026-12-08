@@ -26,7 +26,7 @@ from . import lifecycle
 from .admin_api import AdminHandlerMixin
 from .chat_sse import ChatSSEHandlerMixin
 from .config import validate_config
-from .inbound_read import read_body_bounded
+from .inbound_read import arm_inbound_reads, read_body_bounded
 from .nesting import (MAX_JSON_NESTING_DEPTH, _nesting_limit_message,
                       check_payload_nesting, nesting_event)
 from .sanitize import sanitize_error
@@ -116,6 +116,18 @@ def _crlf_safe(headers):
 
 
 class ProxyHandler(AdminHandlerMixin, ChatSSEHandlerMixin, http.server.BaseHTTPRequestHandler):
+
+    def setup(self):
+        # The stock setup built rfile; wrap it so every inbound read
+        # phase — stdlib request-line/header reads and
+        # read_body_bounded's body read — flows through the
+        # per-read-gap bound (inbound_read.arm_inbound_reads). The
+        # order is load-bearing: super().setup() must run first or
+        # there is no rfile to wrap. Writes never pass through the
+        # wrapper, so response writes and SSE streaming keep today's
+        # blocking behavior.
+        super().setup()
+        self.rfile = arm_inbound_reads(self.rfile, self)
 
     def send_response(self, code, message=None):
         """send_response minus BaseHTTPRequestHandler's auto-emitted pair.
