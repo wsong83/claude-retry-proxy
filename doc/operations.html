@@ -178,7 +178,9 @@ buttons, which do deliberately different things:</p>
     <td>Update tier mappings. <code>400</code> for each rejection below — a tier name
         that is not a safe-charset string, a tier carrying an unsupported key, an
         invalid (or non-string) provider/model/key name, and a model that is not in
-        the provider's catalog</td></tr>
+        the provider's catalog. <code>408</code> <code>inbound_body_timeout</code> (flat
+        <code>{"error", "code"}</code> shape) when the declared body delivers no byte within
+        <code>PROXY_READ_TIMEOUT</code> — the inbound read is bounded on this branch too</td></tr>
 <tr><td><span class="badge badge-anthropic">POST</span></td><td><code>/admin/api/reload</code></td>
     <td>Reload the provider catalog from <code>models.json</code>. Never re-reads the tier mapping
         and writes nothing. <code>400</code> — naming the tier, provider, and model — when a tier
@@ -390,10 +392,17 @@ does not add one by default, so pass it explicitly —
 as trusted. The CLI's own <code>stop</code> and <code>reload</code> commands do supply it, so only
 hand-rolled requests need this. Admin request bodies are capped at <strong>64 KB</strong>, and a
 body nested past the proxy's 500-level JSON nesting limit is refused with <code>400</code> (see
-<a href="architecture.html#nesting-limit">architecture.html#nesting-limit</a>). Both refusals keep
-the admin surface's flat body shape — <code>{"error": …}</code>, carrying
-<code>"code": "nesting_limit_exceeded"</code> on the nesting one — rather than the Anthropic error
-envelope the client-facing API uses.
+<a href="architecture.html#nesting-limit">architecture.html#nesting-limit</a>). A declared body
+that delivers no byte within <code>PROXY_READ_TIMEOUT</code> is refused with <code>408</code>
+(<code>"code": "inbound_body_timeout"</code>) — the inbound read is bounded per read gap on this
+branch too, and its error send is deliberately unguarded (matching the 400/403/413 branches'
+send convention), so a client still sending at close may observe the reset rather than the
+response. All three refusals keep the admin surface's flat body shape —
+<code>{"error": …}</code>, carrying <code>"code": "nesting_limit_exceeded"</code> on the nesting
+one and <code>"code": "inbound_body_timeout"</code> on the read-timeout one — rather than the
+Anthropic error envelope the client-facing API uses. The 408 also writes a metadata-light
+<code>request</code> trace entry (the admin surface otherwise writes none) so a stalled-body
+stall is visible in the trace.
 </div>
 
 <!-- Owns the shutdown fact: what is killed, what the client sees, which trace entry is lost.

@@ -241,6 +241,8 @@ not carried — recount on demand with the command above, or read the aggregator
     <td>Response model rewriting: buffered and SSE rewrite, leading-event degradation, the scan budget, and the two-tiers-same-model collision</td></tr>
 <tr><td><code>test_error_envelopes.py</code></td>
     <td>Request-entry rejection shapes and the error envelope conformance pins</td></tr>
+<tr><td><code>test_inbound_read.py</code></td>
+    <td>The bounded inbound-body read: the helper's socketpair unit contract and real-socket 408 pins on both read sites (main-path envelope, admin flat pair) with post-timeout health checks and a flowing-body control — see <a href="architecture.html#request-path">architecture.html#request-path</a></td></tr>
 <tr><td><code>test_nesting_limit.py</code></td>
     <td>The nesting-limit guard across the client, upstream, SSE, transform, capture, and admin sites</td></tr>
 <tr><td><code>test_nesting.py</code></td>
@@ -408,7 +410,7 @@ EOF</code></pre>
 
 <h3 id="cat-2">Category 2 — Retry, Streaming, and Size Caps</h3>
 
-<p><strong>Scope:</strong> The retry ladder, the streaming and buffered response paths, and the body/response size limits that cut them short.</p>
+<p><strong>Scope:</strong> The retry ladder, the streaming and buffered response paths, the body/response size limits that cut them short, and the bounded inbound body read.</p>
 
 <h4><code>tests/test_retry_streaming.py</code> — retry backoff and exhaustion envelopes</h4>
 <ul>
@@ -466,6 +468,14 @@ EOF</code></pre>
 <ul>
 <li><code>test_compute_jittered_delay_bounds</code>: Unit-test compute_jittered_delay: bounds, rounding, de-sync pattern, guards, thread-local RNG.</li>
 <li><code>test_crlf_header_filter</code>: In-process unit test of _crlf_safe: clean headers pass through; a header VALUE containing CR/LF is omitted; a header NAME containing CR/LF is omitted; None → {}; a mixed…</li>
+</ul>
+
+<h4><code>tests/test_inbound_read.py</code> — the bounded inbound body read (added 2026-12-08)</h4>
+<ul>
+<li>Socketpair unit cases for <code>read_body_bounded</code>: a zero/negative length short-circuits to <code>b&quot;&quot;</code> without arming any timeout; a prompt body is returned whole with the previous socket timeout restored; a stalled read returns <code>None</code> within the armed bound and still restores; a pre-set socket timeout survives a successful read unchanged; a partial-then-stall body returns <code>None</code> (the partial data is discarded — the caller answers 408); a peer FIN yields the short read as bytes, not <code>None</code> — FIN stays the caller&#x27;s body-parse problem, unchanged from the unbounded read.</li>
+<li>Main-path stall (spawned proxy, <code>PROXY_READ_TIMEOUT</code> at its validation floor): complete headers with a legal Content-Length and no body bytes → <code>408</code> <code>api_error</code>/<code>inbound_body_timeout</code> envelope carrying a request_id, one tier-less <code>request</code> trace entry with the measured total latency, then the proxy answers a normal request with 200 — the worker was released, not wedged.</li>
+<li>Admin-path stall (same shape against <code>/admin/api/switch</code> with a valid Origin): <code>408</code> flat <code>{&quot;error&quot;, &quot;code&quot;}</code> pair with <code>inbound_body_timeout</code> and the literal message, a metadata-light trace entry carrying the request_id, then a valid switch succeeds — the admin surface stays live.</li>
+<li>Flowing-body control: a body delivered in chunks inside the window completes normally end to end (200; the upstream receives the reassembled body with the tier&#x27;s provider model) — the bound does not trip honest clients.</li>
 </ul>
 
 <h3 id="cat-3">Category 3 — Mode Dispatch</h3>

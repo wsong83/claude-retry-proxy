@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import tempfile
+import types
 
 
 def _drive_post_in_process(srv, path, body_bytes, client_port=55557):
@@ -30,6 +31,14 @@ def _drive_post_in_process(srv, path, body_bytes, client_port=55557):
         "Content-Length": str(len(body_bytes)),
         "Origin": "http://127.0.0.1:{}".format(srv.SETTINGS.port),
     }
+    # The admin switch branch routes its body read through
+    # inbound_read.read_body_bounded, which arms/restores the socket
+    # timeout on handler.connection. A real handler has one; this
+    # double carries an inert stand-in (BytesIO never blocks, so the
+    # timeout is never exercised) — without it every non-empty-body
+    # drive raises AttributeError out of the helper.
+    handler.connection = types.SimpleNamespace(
+        gettimeout=lambda: None, settimeout=lambda t: None)
     handler.rfile = io.BytesIO(body_bytes)
     handler.wfile = io.BytesIO()
     handler._send_response = (

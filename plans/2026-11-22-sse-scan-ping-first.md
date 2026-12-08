@@ -430,7 +430,7 @@ Doc synchronization is specified in **Guidance for Planner** (five surfaces; lan
 **Deferred issues:**
 
 - [sse-rewrite-ping-first](./tmp/reports/defer-issue-sse-rewrite-ping-first.json) — adopted by this plan, **Resolved** 2026-11-22; its report retires via the Step 9.6 hand-off at commit.
-- [sink-warning-in-process-unit-tests](./tmp/reports/defer-issue-sink-warning-in-process-unit-tests.json) — standalone **Open** deferral (two pre-existing cosmetic stderr warnings from in-process unit tests with unconfigured sinks; test hygiene only, zero verdict impact); stays on disk until a future plan adopts it.
+- [sink-warning-in-process-unit-tests](./tmp/reports/defer-issue-sink-warning-in-process-unit-tests.json) — standalone **Open** deferral (two pre-existing cosmetic stderr warnings from in-process unit tests with unconfigured sinks; test hygiene only, zero verdict impact); stays on disk until a future plan adopts it. Resolved 2026-12-08 by plan 2026-12-08-inbound-read-bounds: mega-audit-corrected cause (the blanket `json.dumps` patch, not an unconfigured sink) — the guard test's fault is scoped to its sentinel and full-module runs are warning-free; nesting half resolved, the selected-run standalone artifact remains documented.
 
 ## Cross-References to Prior Plans
 

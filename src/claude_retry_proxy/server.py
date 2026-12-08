@@ -26,6 +26,7 @@ from . import lifecycle
 from .admin_api import AdminHandlerMixin
 from .chat_sse import ChatSSEHandlerMixin
 from .config import validate_config
+from .inbound_read import read_body_bounded
 from .nesting import (MAX_JSON_NESTING_DEPTH, _nesting_limit_message,
                       check_payload_nesting, nesting_event)
 from .sanitize import sanitize_error
@@ -566,7 +567,31 @@ class ProxyHandler(AdminHandlerMixin, ChatSSEHandlerMixin, http.server.BaseHTTPR
                 "error": "Payload too large"
             })
             return
-        body = self.rfile.read(content_length) if content_length > 0 else b""
+        read_start = time.time()
+        body = read_body_bounded(self, content_length)
+        if body is None:
+            error_msg = "inbound body read timed out"
+            try:
+                self._send_response(408, _error_body(
+                    "api_error", "inbound_body_timeout",
+                    error_msg, request_id))
+            except _DISCONNECT_ERRORS:
+                self._log_client_disconnect(request_id, 408, 0)
+            log_trace({
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "event": "request",
+                "request_id": request_id,
+                "method": self.command,
+                "path": self.path,
+                "model": "unknown",
+                "status": "failure",
+                "http_status": 408,
+                "retries": 0,
+                "total_latency_sec": round(time.time() - read_start, 3),
+                "first_byte_latency_ms": None,
+                "error": error_msg
+            })
+            return
 
         # Ownership check before the body is parsed anywhere (extract_model,
         # the forward path, and the --all capture all read these same bytes).

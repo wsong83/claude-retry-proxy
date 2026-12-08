@@ -25,6 +25,7 @@ from . import runtime_state
 from .config import (load_models_document, models_path_for, validate_config,
                      write_config)
 from .forwarder import _error_body
+from .inbound_read import read_body_bounded
 from .keys import vendor_key_names
 from .nesting import (_nesting_limit_message, check_payload_nesting,
                       nesting_event)
@@ -241,11 +242,42 @@ class AdminHandlerMixin:
             self._send_response(413, b'{"error":"request body too large"}')
             return
 
-        body = self.rfile.read(content_length) if content_length > 0 else b""
         # The admin surface keeps its documented exclusion from the
         # Anthropic envelope, so this branch owns its own request_id (the
-        # shared one is only assigned further down, on the client path).
+        # shared one is only assigned further down, on the client path);
+        # minted before the read so the timeout path can trace too.
         request_id = str(uuid.uuid4())
+        read_start = time.time()
+        body = read_body_bounded(self, content_length)
+        if body is None:
+            error_msg = "inbound body read timed out"
+            # Traced BEFORE the send: the send below is deliberately
+            # unguarded (the admin surface's 400/403/413 convention), so a
+            # client that stalls and then disconnects would otherwise lose
+            # this entry — the DoS-visibility record must not depend on the
+            # client reading the answer. The send itself stays unguarded; a
+            # client still sending at close may observe ECONNRESET instead —
+            # the connection dies either way, and the bound's purpose is
+            # thread release, not client notification.
+            log_trace({
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "event": "request",
+                "request_id": request_id,
+                "method": self.command,
+                "path": self.path,
+                "model": "unknown",
+                "status": "failure",
+                "http_status": 408,
+                "retries": 0,
+                "total_latency_sec": round(time.time() - read_start, 3),
+                "first_byte_latency_ms": None,
+                "error": error_msg
+            })
+            self._send_response(
+                408,
+                b'{"error":"inbound body read timed out",'
+                b'"code":"inbound_body_timeout"}')
+            return
         _nesting = check_payload_nesting(body)
         if _nesting is not None:
             message = _nesting_limit_message(_nesting)

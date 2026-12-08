@@ -114,6 +114,11 @@ def _start_hanging_chat_proxy(pre_body, hold_s, post_body=None, gap_s=0.0,
         passphrase=None, trace_file=trace_file, extra_env=extra_env)
 
     if not probe_ok:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
         server.shutdown()
         shutil.rmtree(temp_dir, ignore_errors=True)
         return None, None, None

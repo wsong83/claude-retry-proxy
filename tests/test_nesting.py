@@ -867,14 +867,27 @@ def test_nesting_guard_transform_and_guard_encode():
     ``test_transform_failure_passthrough`` (test_mode_dispatch.py), which drives
     it on malformed wire bytes. Here the decode succeeds and the re-serialize
     is what faults.
+
+    The fault is scoped to the sentinel the transform returns (the same
+    scoped-double pattern as ``test_nesting_guard_sse_event_encode``): a
+    blanket ``RecursionError`` also breaks the sink's own ``json.dumps``
+    inside ``log_trace``, which emitted a spurious trace-sink warning.
     """
     print("\n--- Test: Guard — _transform_and_guard (encode branch) ---")
     from claude_retry_proxy.transforms_common import _transform_and_guard
 
     raw = b'{"id":"msg_1","content":[]}'
-    with unittest.mock.patch("json.dumps", side_effect=RecursionError):
+    real_dumps = json.dumps
+    poisoned = object()
+
+    def dumps_for_test(obj, *args, **kwargs):
+        if obj is poisoned:
+            raise RecursionError("simulated encoder fault")
+        return real_dumps(obj, *args, **kwargs)
+
+    with unittest.mock.patch("json.dumps", side_effect=dumps_for_test):
         out = _transform_and_guard(
-            raw, "sonnet", lambda parsed, tier, **kw: parsed,
+            raw, "sonnet", lambda parsed, tier, **kw: poisoned,
             "req-nesting-guard-transform", "chat", "p")
     if out != raw:
         fail("encode fault: expected the raw bytes, got {!r}".format(out[:120]))

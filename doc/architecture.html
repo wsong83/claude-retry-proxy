@@ -42,7 +42,7 @@ where the request should go and what it should look like when it gets there.</p>
   <div class="overview-card"><div class="num">11</div><div class="label">max attempts (default)</div></div>
   <div class="overview-card"><div class="num">30s</div><div class="label">backoff cap (default)</div></div>
   <div class="overview-card"><div class="num">30s</div><div class="label">swap silence budget</div></div>
-  <div class="overview-card"><div class="num">120s</div><div class="label">upstream stall timeout</div></div>
+  <div class="overview-card"><div class="num">120s</div><div class="label">read timeout — upstream stall + inbound body</div></div>
 </div>
 
 <h2 id="request-path">The request path</h2>
@@ -59,6 +59,26 @@ process state it swaps lives attribute-form in
 runs in <code>ChatSSEHandlerMixin</code> in
 <code>src/claude_retry_proxy/chat_sse.py</code>, which <code>ProxyHandler</code>
 inherits (2026-11-17 chat-SSE extraction).</p>
+
+<div class="step-box info">
+<div class="step-label">Step 0 — Read the body (bounded)</div>
+<p>After the <code>Content-Length</code> header parses and passes the size cap, the declared
+body is read through <code>read_body_bounded</code>
+(<code>src/claude_retry_proxy/inbound_read.py</code>): the socket timeout is armed around the
+read <em>only</em> — a per-read-gap bound at <code>PROXY_READ_TIMEOUT</code>, never a total
+deadline — and the previous timeout is restored in every outcome, so response writes and SSE
+streaming on the same connection keep their blocking behaviour. A peer that delivers no byte
+within the bound is answered <code>408 inbound_body_timeout</code> and the worker thread is
+released; a peer FIN still yields a short read, rejected downstream by the body parse,
+unchanged. Bytes already buffered are served without touching the socket, so an honest client
+can never trip the bound. Residuals, deliberate: a slow-drip client delivering one byte per gap
+pins the thread for up to <code>content_length × read_timeout</code>, and concurrent stalled
+connections are uncapped — the bound narrows the stall class; it does not close it (the
+structural limit is the thread-per-connection model). The request-line/header read
+<em>before</em> this point is not bounded. The admin switch branch answers the same condition
+with its flat <code>{"error", "code"}</code> shape — see
+<a href="operations.html#admin">operations.html#admin</a>.</p>
+</div>
 
 <div class="step-box info">
 <div class="step-label">Step 1 — Extract the model</div>
@@ -330,6 +350,14 @@ must stay JSON-escaped.</p>
         JSON path. See <a href="#nesting-limit">JSON nesting limit</a></td></tr>
 <tr><td><code>payload_too_large</code></td><td><code>request_too_large</code></td><td>413</td>
     <td>The body exceeds <code>PROXY_MAX_BODY_SIZE</code></td></tr>
+<tr><td><code>inbound_body_timeout</code></td><td><code>api_error</code></td><td>408</td>
+    <td>The client declared a body and then delivered no byte of it within
+        <code>PROXY_READ_TIMEOUT</code> — the inbound read is bounded per read gap (see
+        <a href="#request-path">the request path</a>). Both read sites answer it; the admin
+        switch branch uses its flat <code>{"error", "code"}</code> shape instead of this
+        envelope (see <a href="operations.html#admin">operations.html#admin</a>). The
+        connection closes on the timeout, so a still-sending client may observe the reset
+        rather than the 408</td></tr>
 <tr><td><code>invalid_provider_key</code></td><td><code>api_error</code></td><td>500</td>
     <td>The tier's key selector resolves to no usable key at request time</td></tr>
 <tr><td><code>invalid_provider_mode</code></td><td><code>api_error</code></td><td>500</td>

@@ -18,9 +18,13 @@
 one <code>request</code> entry, and the proxy's own lifecycle and internal events append their own
 entries alongside it. Requests rejected before forwarding write nothing when the rejection happens
 before the body is read — a malformed <code>Content-Length</code> — and admin API calls never write
-a <code>request</code> entry; the rejections decided <em>after</em> the body is read do write one:
-the oversized-body 413, the nesting-limit 400, and the pre-routing 400s for an unrecognised model,
-method or path, each with the shape noted under the entry schema above. Over-deep <em>upstream</em>
+a <code>request</code> entry <em>except</em> the body-read timeout below; the rejections decided
+at the body read or after it do write one: the inbound-body 408 (<code>inbound_body_timeout</code>;
+decided <em>during</em> the read — the declared body never fully arrived; both read sites write
+it, the admin switch branch included), the oversized-body 413, the nesting-limit 400, and the
+pre-routing 400s for an
+unrecognised model, method or path, each with the shape noted under the entry schema above.
+Over-deep <em>upstream</em>
 payloads are not rejections at all — they are forwarded or skipped, with a
 <code>nesting_limit_exceeded</code> event.</p>
 
@@ -44,7 +48,7 @@ entry, not the file.</p>
 <tr><td><code>provider</code></td><td>string</td><td>The provider that served it</td></tr>
 <tr><td><code>key</code></td><td>string</td><td>The resolved key <em>name</em>. <strong>Omitted entirely</strong> when resolution is impossible.</td></tr>
 <tr><td><code>status</code></td><td>string</td><td><code>"success"</code> or <code>"failure"</code></td></tr>
-<tr><td><code>http_status</code></td><td>number</td><td>Upstream status. <code>0</code> means a connection-level failure.</td></tr>
+<tr><td><code>http_status</code></td><td>number</td><td>The upstream status when the request reached upstream; a proxy-generated status when it did not — the 408 inbound-body timeout, the 413, the 400/409 rejections, the 500s, the 502 give-up, the 503 swap evictions. <code>0</code> means a connection-level failure.</td></tr>
 <tr><td><code>retries</code></td><td>number</td><td>How many retries were performed</td></tr>
 <tr><td><code>total_latency_sec</code></td><td>number</td><td>Entire request, including all retry waits. Rounded to 3 decimals.</td></tr>
 <tr><td><code>first_byte_latency_ms</code></td><td>number or null</td><td>Time to first byte; <code>null</code> when not measured</td></tr>
@@ -55,13 +59,18 @@ entry, not the file.</p>
 </table>
 
 <div class="warn">
-<strong>The "present on every entry" invariant above has two exceptions.</strong> The oversized-body
-rejection <em>and</em> the nesting-limit rejection write their entries <em>before</em> routing, so
-they carry no <code>tier</code> and no <code>provider</code> — and, for the same reason, no
-<code>client_user_agent</code> either: both are written before the request is routed, and a client's
-User-Agent cannot cause a 413 or a nesting rejection. Their <code>error</code> fields differ in
-kind: the 413's message is a literal, while the nesting 400's carries the offset and the
-locator path — client-derived key text — into the entry.
+<strong>The "present on every entry" invariant above has three exceptions.</strong> The
+oversized-body rejection, the nesting-limit rejection, <em>and</em> the inbound-body 408 write
+their entries <em>before</em> routing, so they carry no <code>tier</code> and no
+<code>provider</code> — and, for the same reason, no <code>client_user_agent</code> either: all
+are written before the request is routed, and a client's User-Agent cannot cause a 413, a
+nesting rejection, or a body-read timeout. Their <code>error</code> fields differ in kind: the
+413's and the 408's messages are literals (the 408's is <code>inbound body read timed out</code>),
+while the nesting 400's carries the offset and the locator path — client-derived key text — into
+the entry. The 408's <code>total_latency_sec</code> is the measured wait (approximately the read
+timeout — the entry is written when the bound fires), not the write-time value of the
+413/nesting entries, and its <code>model</code> is <code>"unknown"</code> (the body never
+arrived, so no model was ever extracted).
 Separately, on the pre-routing 400 paths — an unrecognised model, a
 disallowed method, a disallowed path — the entry carries <code>provider: null</code>, even though the
 table above types <code>provider</code> as a string. Both follow from where the entry is written: at

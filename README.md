@@ -572,7 +572,7 @@ re-read — a possibly pre-swap row must never be left pressable, because
 | `PROXY_MAX_BODY_SIZE` | `10485760` | 1024–100 MiB | Request body size cap (bytes); larger → 413. Also caps the upstream error body drain on retry exhaustion. |
 | `PROXY_MAX_RESPONSE_SIZE` | `104857600` | 1024–1 GiB | Streaming response size cap (bytes); larger → truncated with a warning trace event. |
 | `PROXY_SWAP_SILENCE_TIMEOUT` | `30` | 1–300 | Per-request silence budget (seconds) for the config-swap drain: how long the drain waits with no upstream byte from *any* in-flight request before declaring the remainder silent and evicting it retryably (`config_swap_restart`). Read at startup. |
-| `PROXY_READ_TIMEOUT` | `120` | 10–600 | Upstream stall timeout, seconds — applied uniformly on the httpx2 upstream client (connect, headers, and each inter-byte gap). A streamed response silent longer than this ends at its next read boundary. Read at startup. |
+| `PROXY_READ_TIMEOUT` | `120` | 10–600 | Upstream stall timeout, seconds — applied uniformly on the httpx2 upstream client (connect, headers, and each inter-byte gap). Also bounds the inbound request-body read (main path and admin switch): armed around the read only — a per-read-gap bound, never a total deadline — and a peer that stalls with a declared but undelivered body gets `408 inbound_body_timeout`. Slow-drip clients (one byte per gap) and concurrent stalled connections stay uncapped. A streamed response silent longer than this ends at its next read boundary. Read at startup. |
 | `PROXY_LOG_ALL` | unset | `1` to enable | Log full request bodies; response bodies on error paths only (streamed 2xx bodies are not captured) |
 | `PROXY_TRACE_FILE` | `~/.claude/logs/proxy-trace.jsonl` | path | Trace log location |
 | `PROXY_KEYS_PATH` | `~/.claude/keys-index.json` | path | Keys file location (encrypted or plain JSON) |
@@ -611,9 +611,10 @@ model string runs long. When a request carries the header more
 than once, the recorded value is the last `User-Agent` line the proxy sends
 upstream, so it still names the UA that produced the response; the field is
 omitted when that resolved value is empty (no header at all, or an empty last
-one). (Two pre-routing rejections are the exception — the 413 for an oversized body
-and the 400 for a body past the nesting limit: both are written before routing
-and carry no `client_user_agent`, no `tier` and no `provider`.) It is the
+one). (Pre-routing rejections are the exception — the 413 for an oversized body,
+the 400 for a body past the nesting limit, and the 408 for a declared body that
+never arrives within `PROXY_READ_TIMEOUT`: all are written before routing and
+carry no `client_user_agent`, no `tier` and no `provider`.) It is the
 *inbound* value, the opposite of `extra_request_headers`, which records
 resolved *outbound* values.
 Lifecycle markers (`proxy_start`, `proxy_ready`, `proxy_stop`) and per-retry

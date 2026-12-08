@@ -40,6 +40,7 @@ from test_harness_hardening import ALL_TESTS as HARNESS_HARDENING_TESTS
 from test_response_headers import ALL_TESTS as RESPONSE_HEADERS_TESTS
 from test_spawn_isolation import ALL_TESTS as SPAWN_ISOLATION_TESTS
 from test_lifecycle import ALL_TESTS as LIFECYCLE_TESTS
+from test_inbound_read import ALL_TESTS as INBOUND_READ_TESTS
 
 ALL_TESTS = (
     UNIT_TESTS +
@@ -74,7 +75,8 @@ ALL_TESTS = (
     HARNESS_HARDENING_TESTS +
     RESPONSE_HEADERS_TESTS +
     SPAWN_ISOLATION_TESTS +
-    LIFECYCLE_TESTS
+    LIFECYCLE_TESTS +
+    INBOUND_READ_TESTS
 )
 
 if __name__ == "__main__":
