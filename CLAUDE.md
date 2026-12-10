@@ -424,10 +424,11 @@ what you need in context, and the link has the rest.
   analysis: per-model request count, retries, success rates, TTFT, latency.
 - [plans/](plans/) — completed implementation plans, one per feature, with
   design rationale, issue log, and test results.
-- Extraction design rationale lives in
-  `tmp/plans/2026-07-17-extract-retry-proxy-design.md` (gitignored — planning
-  artifact, not published). Multi-provider gateway design lives in
-  `tmp/plans/2026-08-23-cc-switch-mode.md` (gitignored).
+- The multi-provider gateway design lives at
+  [plans/2026-08-23-cc-switch-mode.md](plans/2026-08-23-cc-switch-mode.md).
+  The extraction design rationale was retired 2026-12-10 (superseded by the
+  global refactor-split guide; its implementation plan is archived at
+  [plans/2026-07-17-extract-retry-proxy.md](plans/2026-07-17-extract-retry-proxy.md)).
 
 No other supplementary docs.
 
