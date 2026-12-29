@@ -238,6 +238,18 @@ def test_settings_object_shape():
         else:
             fail("SETTINGS.{}: expected {}, got {}".format(
                 attr, typ.__name__, type(got).__name__))
+    # Default-value pin (plan 2026-12-29-raise-body-size-default): the
+    # import-time default of max_body_size is 32 MiB. Skipped when the env
+    # var is present — a developer shell that exports it would mask the
+    # default.
+    if "PROXY_MAX_BODY_SIZE" not in os.environ:
+        if settings.SETTINGS.max_body_size == 32 * 1024 * 1024:
+            pass_("max_body_size default is 32 MiB")
+        else:
+            fail("max_body_size default is not 32 MiB: {!r}".format(
+                settings.SETTINGS.max_body_size))
+    else:
+        pass_("skipped: PROXY_MAX_BODY_SIZE is set in the environment")
     if settings.SETTINGS.models_template_path != \
             settings.SETTINGS.config_template_path:
         pass_("models_template_path differs from config_template_path")

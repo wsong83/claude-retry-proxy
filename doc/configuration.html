@@ -416,8 +416,8 @@ is absent both processes honor the same variable.</p>
     <td>First backoff delay, in seconds</td></tr>
 <tr><td><code>PROXY_MAX_DELAY</code></td><td class="num">30</td><td class="num">1–300</td>
     <td>Backoff cap in seconds, applied <em>before</em> jitter</td></tr>
-<tr><td><code>PROXY_MAX_BODY_SIZE</code></td><td class="num">10485760</td><td class="num">1024–104857600</td>
-    <td>Request body cap (bytes) → <code>413</code>. Also caps the give-up error-body drain.</td></tr>
+<tr><td><code>PROXY_MAX_BODY_SIZE</code></td><td class="num">33554432</td><td class="num">1024–104857600</td>
+    <td>Request body cap (bytes) → <code>413</code>. Also bounds the give-up error-body drain and the compat 400-complaint matchers.</td></tr>
 <tr><td><code>PROXY_MAX_RESPONSE_SIZE</code></td><td class="num">104857600</td><td class="num">1024–1073741824</td>
     <td>Streaming response cap (bytes); exceeding it truncates with a trace event</td></tr>
 <tr><td><code>PROXY_SWAP_SILENCE_TIMEOUT</code></td><td class="num">30</td><td class="num">1–300</td>

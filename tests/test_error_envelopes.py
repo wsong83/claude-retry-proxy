@@ -161,7 +161,7 @@ def test_error_envelope_shape():
         conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
         conn.putrequest("POST", "/v1/messages")
         conn.putheader("Content-Type", "application/json")
-        conn.putheader("Content-Length", str(10485760 + 1))
+        conn.putheader("Content-Length", str(32 * 1024 * 1024 + 1))
         conn.endheaders()
         resp = conn.getresponse()
         status = resp.status

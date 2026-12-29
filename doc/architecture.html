@@ -541,9 +541,11 @@ and the slow path early-exits at the first excess, so a rejecting scan costs
 microseconds <em>when the crossing is early in the payload</em>. A crossing late in a large body is
 the other case: the early exit never fires before the scan has walked everything ahead of it, and
 that is the figure below. Measured 2026-10-25 on Python 3.14.7, a full slow-path scan costs 13 ms
-at 0.29 MiB, 131 ms at 2.9 MiB and 420 ms at the 9.65 MiB body cap — against 4 / 46 / 158 ms for
+at 0.29 MiB, 131 ms at 2.9 MiB and 420 ms at a 9.65 MiB payload — against 4 / 46 / 158 ms for
 the <code>json.loads</code> the same payload needs anyway, and only payloads that are about to be
-parsed are ever scanned. Re-take both measurements — the scan cost, and the walker ceiling that
+parsed are ever scanned. The scan is linear in body size, so the full-scan worst case scales with
+the request cap — roughly 3.3× the 9.65 MiB figure at the 32 MiB default request cap.
+Re-take both measurements — the scan cost, and the walker ceiling that
 justifies the constant — with:</p>
 
 <pre>python3 - &lt;&lt;'EOF'
