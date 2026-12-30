@@ -1081,6 +1081,63 @@ def _setup_default_three_tier_test():
     return _setup_tier_routing_test(tiers, vendors)
 
 
+def _setup_sse_rewrite_case(handler_class):
+    """The SSE-rewrite test spine, moved byte-verbatim from the five tests in
+    tests/test_model_rewrite.py (plan 2026-12-30-model-rewrite-sse-dedup).
+
+    Binds the caller's mock-upstream handler class on a free port, starts its
+    serve_forever thread, then runs the default three-tier setup with
+    caller_owns_ports=True. Two declared shapings relative to the moved
+    lines: the ThreadingHTTPServer construction line takes the handler class
+    as the `handler_class` parameter, and the return tuple is reshaped.
+    `temp_dir`, `mock_servers` and `upstream_port` are dropped from the
+    return — no call site uses them.
+
+    Returns (mock_server, proxy_port, proc, cleanup).
+
+    Failure shape: on setup failure _setup_tier_routing_test returns
+    (None,)*5, so this helper returns (mock_server, None, None, None) —
+    `cleanup` is None. Every caller MUST keep the
+    `if proc is None: mock_server.shutdown(); fail(...); return` guard.
+    """
+    upstream_port = find_free_port()
+    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), handler_class)
+    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
+    mock_thread.start()
+    time.sleep(0.2)
+    tiers = {
+        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
+        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
+        "opus": {"provider": "p", "model": "claude-opus-5"},
+    }
+    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
+    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(
+        tiers, vendors, caller_owns_ports=True)
+    return mock_server, proxy_port, proc, cleanup
+
+
+def _send_sse_rewrite_stream_request(proxy_port):
+    """The SSE-rewrite streaming request block, moved byte-verbatim from the
+    four streaming tests in tests/test_model_rewrite.py (plan
+    2026-12-30-model-rewrite-sse-dedup).
+
+    Sends one streaming message to the proxy and returns the decoded response
+    body (`resp_data`). The block's unguarded socket operations (no
+    try/except; `conn.close()` skipped on error) are a deliberate
+    verbatim-move preservation of today's behavior — the same reason
+    `_send_proxy_request_stream` was rejected for reuse (different contract:
+    timeout 30 vs 10, chunked-bytes return vs full-read str).
+    """
+    body = json.dumps({"model": "sonnet", "messages": [{"role": "user", "content": "hi"}], "stream": True})
+    import http.client as _hc
+    conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
+    conn.request("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
+    resp = conn.getresponse()
+    resp_data = resp.read().decode()
+    conn.close()
+    return resp_data
+
+
 # ===========================================================================
 # Test: Admin API Switch
 # ===========================================================================

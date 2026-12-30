@@ -18,8 +18,9 @@ from _harness import (
     _parse_sse_frames,
     _send_proxy_request,
     _send_proxy_request_stream,
+    _send_sse_rewrite_stream_request,
     _setup_default_three_tier_test,
-    _setup_tier_routing_test,
+    _setup_sse_rewrite_case,
     _sse_frames_with_type,
     _start_mode_proxy,
     _start_proxy_server_directly,
@@ -76,7 +77,6 @@ def test_response_model_rewrite_streaming():
     """Verify SSE message_start event has tier name, subsequent events unchanged."""
     print("\n--- Test: Response Model Rewrite Streaming ---")
 
-    upstream_port = find_free_port()
 
     # Mock that streams SSE
     class SSEHandler(http.server.BaseHTTPRequestHandler):
@@ -99,20 +99,8 @@ def test_response_model_rewrite_streaming():
         def log_message(self, format, *args):
             pass
 
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), SSEHandler)
-    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
-    mock_thread.start()
-    time.sleep(0.2)
+    mock_server, proxy_port, proc, cleanup = _setup_sse_rewrite_case(SSEHandler)
 
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(
-        tiers, vendors, caller_owns_ports=True)
     if proc is None:
         mock_server.shutdown()
         fail("Failed to set up test")
@@ -120,13 +108,7 @@ def test_response_model_rewrite_streaming():
 
     try:
         # Send streaming request
-        body = json.dumps({"model": "sonnet", "messages": [{"role": "user", "content": "hi"}], "stream": True})
-        import http.client as _hc
-        conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
-        conn.request("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        resp_data = resp.read().decode()
-        conn.close()
+        resp_data = _send_sse_rewrite_stream_request(proxy_port)
 
         # Check first event has tier name
         if '"model": "sonnet"' in resp_data or '"model":"sonnet"' in resp_data:
@@ -160,7 +142,6 @@ def test_response_model_rewrite_streaming_non_message_start():
     """
     print("\n--- Test: Response Model Rewrite Streaming Non-Message-Start ---")
 
-    upstream_port = find_free_port()
 
     class SSEHandler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -179,33 +160,15 @@ def test_response_model_rewrite_streaming_non_message_start():
         def log_message(self, format, *args):
             pass
 
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), SSEHandler)
-    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
-    mock_thread.start()
-    time.sleep(0.2)
+    mock_server, proxy_port, proc, cleanup = _setup_sse_rewrite_case(SSEHandler)
 
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(
-        tiers, vendors, caller_owns_ports=True)
     if proc is None:
         mock_server.shutdown()
         fail("Failed to set up test")
         return
 
     try:
-        body = json.dumps({"model": "sonnet", "messages": [{"role": "user", "content": "hi"}], "stream": True})
-        import http.client as _hc
-        conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
-        conn.request("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        resp_data = resp.read().decode()
-        conn.close()
+        resp_data = _send_sse_rewrite_stream_request(proxy_port)
 
         # First event should be unchanged (ping)
         if '{"type": "ping"}' in resp_data or '{"type":"ping"}' in resp_data:
@@ -254,7 +217,6 @@ def test_response_model_rewrite_streaming_ping_first():
     """
     print("\n--- Test: Response Model Rewrite Streaming Ping-First ---")
 
-    upstream_port = find_free_port()
 
     ping_event = b'data: {"type": "ping"}\n\n'
     message_start_event = (b'data: {"type":"message_start",'
@@ -277,33 +239,15 @@ def test_response_model_rewrite_streaming_ping_first():
         def log_message(self, format, *args):
             pass
 
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), PingFirstHandler)
-    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
-    mock_thread.start()
-    time.sleep(0.2)
+    mock_server, proxy_port, proc, cleanup = _setup_sse_rewrite_case(PingFirstHandler)
 
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(
-        tiers, vendors, caller_owns_ports=True)
     if proc is None:
         mock_server.shutdown()
         fail("Failed to set up test")
         return
 
     try:
-        body = json.dumps({"model": "sonnet", "messages": [{"role": "user", "content": "hi"}], "stream": True})
-        import http.client as _hc
-        conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
-        conn.request("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        resp_data = resp.read().decode()
-        conn.close()
+        resp_data = _send_sse_rewrite_stream_request(proxy_port)
 
         # The keep-alive frame forwards byte-identical.
         if ping_event.decode() not in resp_data:
@@ -353,7 +297,6 @@ def test_response_model_rewrite_malformed_leading_event():
     """
     print("\n--- Test: Response Model Rewrite Streaming Malformed Leading Event ---")
 
-    upstream_port = find_free_port()
 
     malformed_event = b'event: ping\ndata: not-json\n\n'
     message_start_event = (b'data: {"type":"message_start",'
@@ -374,33 +317,15 @@ def test_response_model_rewrite_malformed_leading_event():
         def log_message(self, format, *args):
             pass
 
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), MalformedLeadingHandler)
-    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
-    mock_thread.start()
-    time.sleep(0.2)
+    mock_server, proxy_port, proc, cleanup = _setup_sse_rewrite_case(MalformedLeadingHandler)
 
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(
-        tiers, vendors, caller_owns_ports=True)
     if proc is None:
         mock_server.shutdown()
         fail("Failed to set up test")
         return
 
     try:
-        body = json.dumps({"model": "sonnet", "messages": [{"role": "user", "content": "hi"}], "stream": True})
-        import http.client as _hc
-        conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
-        conn.request("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        resp_data = resp.read().decode()
-        conn.close()
+        resp_data = _send_sse_rewrite_stream_request(proxy_port)
 
         if malformed_event.decode() not in resp_data:
             fail("the malformed leading event was not forwarded byte-identically: "
@@ -769,7 +694,6 @@ def test_response_model_rewrite_upstream_model():
     """Upstream returns an arbitrary model name → rewritten to tier name (unconditional rewrite)."""
     print("\n--- Test: Response Model Rewrite Upstream Model ---")
 
-    upstream_port = find_free_port()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -785,20 +709,8 @@ def test_response_model_rewrite_upstream_model():
         def log_message(self, format, *args):
             pass
 
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), Handler)
-    mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
-    mock_thread.start()
-    time.sleep(0.2)
+    mock_server, proxy_port, proc, cleanup = _setup_sse_rewrite_case(Handler)
 
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(
-        tiers, vendors, caller_owns_ports=True)
     if proc is None:
         mock_server.shutdown()
         fail("Failed to set up test")
