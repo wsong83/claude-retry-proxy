@@ -1064,6 +1064,21 @@ def _setup_tier_routing_test(tiers_config, vendors, default_passphrase="test-pas
     return temp_dir, proxy_port, proc, mock_servers, cleanup
 
 
+def _setup_default_three_tier_test():
+    """The standard one-provider three-tier fixture (provider "p", key "k").
+
+    Returns the _setup_tier_routing_test result tuple
+    (temp_dir, proxy_port, proc, mock_servers, cleanup). Callers keep the
+    proc-is-None guard: fail-and-return is the test-local idiom.
+    """
+    upstream_port = find_free_port()
+    tiers = {
+        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
+        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
+        "opus": {"provider": "p", "model": "claude-opus-5"},
+    }
+    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
+    return _setup_tier_routing_test(tiers, vendors)
 
 
 # ===========================================================================

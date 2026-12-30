@@ -18,6 +18,7 @@ from _harness import (
     _parse_sse_frames,
     _send_proxy_request,
     _send_proxy_request_stream,
+    _setup_default_three_tier_test,
     _setup_tier_routing_test,
     _sse_frames_with_type,
     _start_mode_proxy,
@@ -39,15 +40,7 @@ def test_response_model_rewrite():
     """Verify response model name is replaced with tier name (non-streaming)."""
     print("\n--- Test: Response Model Rewrite ---")
 
-    upstream_port = find_free_port()
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(tiers, vendors)
+    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_default_three_tier_test()
     if proc is None:
         fail("Failed to set up test")
         return

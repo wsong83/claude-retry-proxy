@@ -8,7 +8,7 @@ from _harness import (
     _create_test_config,
     _create_test_keys,
     _mode_tiers,
-    _setup_tier_routing_test,
+    _setup_default_three_tier_test,
     _start_admin_proxy,
     _start_proxy_server_directly,
     fail,
@@ -30,15 +30,7 @@ def test_admin_page_served():
     """GET /admin/ returns HTML."""
     print("\n--- Test: Admin Page Served ---")
 
-    upstream_port = find_free_port()
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(tiers, vendors)
+    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_default_three_tier_test()
     if proc is None:
         fail("Failed to set up test")
         return
@@ -80,15 +72,7 @@ def test_admin_api_config():
     """GET /admin/api/config returns current tiers + models."""
     print("\n--- Test: Admin API Config ---")
 
-    upstream_port = find_free_port()
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(tiers, vendors)
+    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_default_three_tier_test()
     if proc is None:
         fail("Failed to set up test")
         return

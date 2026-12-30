@@ -10,7 +10,7 @@
 
 <h1>Test Catalog<span class="sub">Suite layout, harness isolation, and testing patterns</span></h1>
 
-<p><strong>Last updated:</strong> 2026-12-05</p>
+<p><strong>Last updated:</strong> 2026-12-30</p>
 
 <p>The suite is a set of per-area modules merged by a single aggregator. It runs against
 <em>real</em> proxy processes and <em>real</em> mock upstream servers over loopback sockets —
@@ -124,8 +124,8 @@ fallback), and the proxy spawn goes through <code>_spawn_proxy_with_bind_retry</
 deliberate exceptions: the handful of raw test-local <code>ThreadingHTTPServer</code> mocks that
 never pass through a builder (kept as an accepted residual — they hold their ports for a single
 test and are torn down with it), and
-<code>_setup_tier_routing_test</code>'s <code>caller_owns_ports=True</code> mode, used by exactly
-the three SSE-rewrite tests that pre-bind their own listener on the vendor port — there the
+<code>_setup_tier_routing_test</code>'s <code>caller_owns_ports=True</code> mode, used by the
+model-rewrite tests that pre-bind their own listener on the vendor port — there the
 helper's own bind is skipped on collision because the caller's listener <em>is</em> the upstream.
 Second, <em>teardown closes listeners</em>: every harness teardown site (and the six direct-site
 teardowns this plan touched) calls <code>server_close()</code> after <code>shutdown()</code>;
@@ -1467,6 +1467,6 @@ counted.</p>
       that the full suite passes with a live proxy running.</li>
 </ol>
 
-<footer>Last updated: 2026-12-05</footer>
+<footer>Last updated: 2026-12-30</footer>
 </body>
 </html>

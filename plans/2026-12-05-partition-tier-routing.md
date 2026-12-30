@@ -8,6 +8,7 @@
 | Issue | Status | Found | Resolved | Resolved By |
 |-------|--------|-------|----------|-------------|
 | [step2-lane-boundary-denied](./tmp/reports/2026-12-05-partition-tier-routing-step2-lane-boundary-denied.json) — Step 2 (coder round) unexecutable: the coder lane is denied all writes under `tests/` (`Edit(./tests/**)` in `coder.settings.json`) | Resolved | 2026-12-05 | 2026-12-05 | [tester](./tmp/reports/2026-12-05-partition-tier-routing-tester-2026-12-05-2.json) |
+| 2026-12-30-tier-preamble-dedup cross-reference — the shared-inline-code deduplication / shape plan proposed in the Summary (53 duplicated ≥5-line blocks; headline: the 15-line tier-config preamble verbatim in 9 tests across 3 clusters) | Resolved | 2026-12-30 | 2026-12-30 | plan 2026-12-30-tier-preamble-dedup — the follow-up shape plan itself: preamble extracted as Steps 1-3 (re-surveyed 9 to 11 sites at HEAD 2447053); both filed review suggestions adopted as Step 4 and verified; the three hunches weighed (const-lists row accurate-as-is; cat-1 h3 already reworded; standalone order-independence evidenced by full module runs) |
 
 Resolved by tester round 2 after the 2026-12-05 spec revision (History row 3)
 re-routed Step 2 coder → tester follow-up round: the three re-points applied

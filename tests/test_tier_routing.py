@@ -6,6 +6,7 @@ Part of the claude-retry-proxy suite; runnable standalone.
 import json
 from _harness import (
     _send_proxy_request,
+    _setup_default_three_tier_test,
     _setup_tier_routing_test,
     fail,
     find_free_port,
@@ -103,7 +104,7 @@ def test_tier_routing_all_tiers():
 
     try:
         # Test each tier
-        for tier, expected_model in [("haiku", "claude-haudit-4-5"), ("sonnet", "claude-sonnet-5"), ("opus", "claude-opus-5")]:
+        for tier in ("haiku", "sonnet", "opus"):
             body = json.dumps({"model": tier, "messages": [{"role": "user", "content": "hi"}]})
             status, _ = _send_proxy_request(proxy_port, body=body)
 
@@ -131,15 +132,7 @@ def test_model_resolution_reverse_lookup():
     """Send request with actual model name (e.g. "claude-sonnet-5"), verify reverse-mapping to tier."""
     print("\n--- Test: Model Resolution Reverse Lookup ---")
 
-    upstream_port = find_free_port()
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(tiers, vendors)
+    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_default_three_tier_test()
     if proc is None:
         fail("Failed to set up test")
         return
@@ -157,12 +150,13 @@ def test_model_resolution_reverse_lookup():
         # Verify response has tier name
         try:
             resp_data = json.loads(resp_body)
-            if resp_data.get("model") == "sonnet":
-                pass_("Response model rewritten to tier name: sonnet")
-            else:
-                fail(f"Response model not rewritten: {resp_data.get('model')}")
-        except:
-            pass  # Response parsing may not be implemented yet
+        except Exception:
+            fail("Response not JSON: {!r}".format(resp_body[:200]))
+            return
+        if resp_data.get("model") == "sonnet":
+            pass_("Response model rewritten to tier name: sonnet")
+        else:
+            fail(f"Response model not rewritten: {resp_data.get('model')}")
 
     finally:
         cleanup()
@@ -176,15 +170,7 @@ def test_model_resolution_pattern_match():
     """Send request with model name containing tier keyword (e.g. "my-sonnet-model"), verify pattern-match resolves to sonnet tier."""
     print("\n--- Test: Model Resolution Pattern Match ---")
 
-    upstream_port = find_free_port()
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(tiers, vendors)
+    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_default_three_tier_test()
     if proc is None:
         fail("Failed to set up test")
         return
@@ -220,15 +206,7 @@ def test_model_resolution_unknown_rejected():
     """Send request with unrecognized model name (e.g. "gpt-4"), verify 400 error with valid tier list."""
     print("\n--- Test: Model Resolution Unknown Rejected ---")
 
-    upstream_port = find_free_port()
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(tiers, vendors)
+    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_default_three_tier_test()
     if proc is None:
         fail("Failed to set up test")
         return
@@ -278,15 +256,7 @@ def test_model_resolution_none_rejected():
     """Send request with {"model": null}, verify 400 error (not crash)."""
     print("\n--- Test: Model Resolution None Rejected ---")
 
-    upstream_port = find_free_port()
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
-
-    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(tiers, vendors)
+    temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_default_three_tier_test()
     if proc is None:
         fail("Failed to set up test")
         return
