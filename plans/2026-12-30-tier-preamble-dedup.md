@@ -270,7 +270,7 @@ Fenced ```json block — the machine contract read by `parsePlanContext`. Update
 
 ### Deferred Issues
 
-- **tests-bare-except-hygiene** — corpus-wide bare-`except:` hygiene in tests (~20 sites: stdin-close guards across `test_retry_streaming*`/`test_trace`, parse guards in test_admin.py:99, test_model_rewrite.py:64/:822, test_config_keys.py:529), filed standalone 2026-12-30 by the researcher (`defer-issue-tests-bare-except-hygiene.json`); tier:157 excluded (Step 4 owns it). Open on disk; no adopting plan yet.
+- ~~**tests-bare-except-hygiene** — corpus-wide bare-`except:` hygiene in tests (~20 sites: stdin-close guards across `test_retry_streaming*`/`test_trace`, parse guards in test_admin.py:99, test_model_rewrite.py:64/:822, test_config_keys.py:529), filed standalone 2026-12-30 by the researcher (`defer-issue-tests-bare-except-hygiene.json`); tier:157 excluded (Step 4 owns it). Open on disk; no adopting plan yet.~~ Resolved 2026-12-30 by plan 2026-12-30-tests-bare-except-hygiene: converted all 19 remaining bare `except:` handlers to `except Exception:` (tester-verified, numstat 19/19, gate + suite 586/586 green); the deferral report retires at that plan's commit hand-off.
 - **model-rewrite-sse-boilerplate** — SSE mock-upstream handler + stream-consumption boilerplate shared as sub-windows across test_model_rewrite.py streaming tests (whole blocks hash-distinct; needs its own measured survey), split off from this plan's scope at authoring (`defer-issue-model-rewrite-sse-boilerplate.json`, 2026-12-30). Open on disk; must NOT be retired by this plan's resolution.
 
 ## Cross-References to Prior Plans

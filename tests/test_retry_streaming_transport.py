@@ -74,7 +74,7 @@ def test_start_no_auth_header_required():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness (server no longer prints auth token)

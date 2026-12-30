@@ -526,7 +526,7 @@ def test_key_decryption_wrong_passphrase():
                     pass_("Error message mentions passphrase/decryption")
                 else:
                     fail("Error message doesn't mention passphrase issue")
-            except:
+            except Exception:
                 pass
         else:
             fail("Server started with wrong passphrase (should have failed)")

@@ -94,7 +94,7 @@ def test_streaming_response_body():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
@@ -243,7 +243,7 @@ def test_streaming_mid_stream_upstream_failure():
             finally:
                 try:
                     proc.stdin.close()
-                except:
+                except Exception:
                     pass
 
         # TCP probe for readiness

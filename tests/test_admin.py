@@ -96,7 +96,7 @@ def test_admin_api_config():
                 pass_("Config API returns tiers and models")
             else:
                 fail("Config API missing tiers or models")
-        except:
+        except Exception:
             fail("Config API response not valid JSON")
 
     finally:

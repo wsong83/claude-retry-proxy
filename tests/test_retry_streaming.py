@@ -105,7 +105,7 @@ def test_retry_logic():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
@@ -239,7 +239,7 @@ def test_retry_429():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
@@ -378,7 +378,7 @@ def test_retry_429_exhaust_returns_429():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
@@ -507,7 +507,7 @@ def test_exhaust_429_preserves_body():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
@@ -646,7 +646,7 @@ def test_exhaust_connection_error_synthesizes_body():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
@@ -774,7 +774,7 @@ def test_empty_body_429_exhaust():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness

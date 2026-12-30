@@ -103,7 +103,7 @@ def test_trace_markers():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
@@ -295,7 +295,7 @@ def test_relative_log_path():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
@@ -452,7 +452,7 @@ def test_trace_logs_oversized_body():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness

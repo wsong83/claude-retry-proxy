@@ -61,7 +61,7 @@ def test_response_model_rewrite():
                 pass_("Response model rewritten to tier name")
             else:
                 fail(f"Response model not rewritten: {resp_data.get('model')}")
-        except:
+        except Exception:
             fail("Could not parse response JSON")
 
     finally:
@@ -819,7 +819,7 @@ def test_response_model_rewrite_upstream_model():
                 pass_("Unknown upstream model rewritten to tier name")
             else:
                 fail(f"Response model not rewritten: {resp_data.get('model')}")
-        except:
+        except Exception:
             fail("Could not parse response")
 
     finally:

@@ -75,7 +75,7 @@ def test_concurrent_requests():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
@@ -208,7 +208,7 @@ def test_thread_safety():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness

@@ -100,7 +100,7 @@ def test_client_disconnect_no_traceback():
         finally:
             try:
                 proc.stdin.close()
-            except:
+            except Exception:
                 pass
 
     # TCP probe for readiness
