@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from _harness import PROXY_SERVER, _create_test_config_with_flag, _create_test_keys, _derive_models_from_tiers, _drain_child_stderr, _send_proxy_request, fail, find_free_port, pass_, run_cli
+from _harness import PROXY_SERVER, _NoReuseHTTPServer, _bind_mock_server, _create_test_config_with_flag, _create_test_keys, _derive_models_from_tiers, _drain_child_stderr, _send_proxy_request, _start_counting_flaky_upstream, fail, find_free_port, pass_, run_cli
 
 
 def test_disable_retry_count_tokens_503():
@@ -37,7 +37,9 @@ def test_disable_retry_count_tokens_503():
         def log_message(self, format, *args):
             pass
 
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), CountTokens503Handler)
+    mock_server = _bind_mock_server(
+        CountTokens503Handler, upstream_port, server_cls=_NoReuseHTTPServer)
+    actual_port = mock_server.server_address[1]
     threading.Thread(target=mock_server.serve_forever, daemon=True).start()
     time.sleep(0.3)
 
@@ -47,7 +49,7 @@ def test_disable_retry_count_tokens_503():
         "sonnet": {"provider": "test-provider", "model": "claude-sonnet-5"},
         "opus": {"provider": "test-provider", "model": "claude-opus-5"},
     }
-    vendors = {"test-provider": {"url": f"http://127.0.0.1:{upstream_port}", "key": "test-api-key"}}
+    vendors = {"test-provider": {"url": f"http://127.0.0.1:{actual_port}", "key": "test-api-key"}}
     config_path = _create_test_config_with_flag(temp_dir, tiers, True)
     keys_path = _create_test_keys(temp_dir, vendors)
 
@@ -83,6 +85,7 @@ def test_disable_retry_count_tokens_503():
     if not probe_ok:
         proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
         fail("Proxy server failed to start")
         return
@@ -122,6 +125,7 @@ def test_disable_retry_count_tokens_503():
         except subprocess.TimeoutExpired:
             proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
@@ -248,35 +252,10 @@ def test_disable_retry_count_tokens_normal_path_unaffected():
     """Flag=true, /v1/messages still retries normally (503 then 200)."""
     print("\n--- Test: Disable Retry Count Tokens (normal path unaffected) ---")
 
-    upstream_port = find_free_port()
     proxy_port = find_free_port()
-    request_count = [0]
-    count_lock = threading.Lock()
-
-    class FlakyHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            content_len = int(self.headers.get("Content-Length", 0))
-            if content_len > 0:
-                self.rfile.read(content_len)
-            with count_lock:
-                request_count[0] += 1
-                current = request_count[0]
-            if current <= 2:
-                self.send_response(503)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"error":"Service Unavailable"}')
-            else:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"id":"ok","type":"message"}')
-        def log_message(self, format, *args):
-            pass
-
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), FlakyHandler)
-    threading.Thread(target=mock_server.serve_forever, daemon=True).start()
-    time.sleep(0.3)
+    mock_server, request_count = _start_counting_flaky_upstream(
+        find_free_port(), 2)
+    actual_port = mock_server.server_address[1]
 
     temp_dir = tempfile.mkdtemp(prefix="proxy_drct_normal_test_")
     tiers = {
@@ -284,7 +263,7 @@ def test_disable_retry_count_tokens_normal_path_unaffected():
         "sonnet": {"provider": "test-provider", "model": "claude-sonnet-5"},
         "opus": {"provider": "test-provider", "model": "claude-opus-5"},
     }
-    vendors = {"test-provider": {"url": f"http://127.0.0.1:{upstream_port}", "key": "test-api-key"}}
+    vendors = {"test-provider": {"url": f"http://127.0.0.1:{actual_port}", "key": "test-api-key"}}
     config_path = _create_test_config_with_flag(temp_dir, tiers, True)
     keys_path = _create_test_keys(temp_dir, vendors)
 
@@ -320,6 +299,7 @@ def test_disable_retry_count_tokens_normal_path_unaffected():
     if not probe_ok:
         proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
         fail("Proxy server failed to start")
         return
@@ -327,8 +307,7 @@ def test_disable_retry_count_tokens_normal_path_unaffected():
     try:
         status, resp_body = _send_proxy_request(proxy_port)
 
-        with count_lock:
-            total = request_count[0]
+        total = request_count[0]
 
         if total >= 2:
             pass_(f"/v1/messages retried normally (attempts={total})")
@@ -347,6 +326,7 @@ def test_disable_retry_count_tokens_normal_path_unaffected():
         except subprocess.TimeoutExpired:
             proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
@@ -354,35 +334,10 @@ def test_disable_retry_count_tokens_false_retries():
     """Flag=false, count_tokens still retries (503 then 200)."""
     print("\n--- Test: Disable Retry Count Tokens (false retries normally) ---")
 
-    upstream_port = find_free_port()
     proxy_port = find_free_port()
-    request_count = [0]
-    count_lock = threading.Lock()
-
-    class CountTokensFlakyHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            content_len = int(self.headers.get("Content-Length", 0))
-            if content_len > 0:
-                self.rfile.read(content_len)
-            with count_lock:
-                request_count[0] += 1
-                current = request_count[0]
-            if current <= 1:
-                self.send_response(503)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"error":"Service Unavailable"}')
-            else:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"id":"ok","type":"message"}')
-        def log_message(self, format, *args):
-            pass
-
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), CountTokensFlakyHandler)
-    threading.Thread(target=mock_server.serve_forever, daemon=True).start()
-    time.sleep(0.3)
+    mock_server, request_count = _start_counting_flaky_upstream(
+        find_free_port(), 1)
+    actual_port = mock_server.server_address[1]
 
     temp_dir = tempfile.mkdtemp(prefix="proxy_drct_false_test_")
     tiers = {
@@ -390,7 +345,7 @@ def test_disable_retry_count_tokens_false_retries():
         "sonnet": {"provider": "test-provider", "model": "claude-sonnet-5"},
         "opus": {"provider": "test-provider", "model": "claude-opus-5"},
     }
-    vendors = {"test-provider": {"url": f"http://127.0.0.1:{upstream_port}", "key": "test-api-key"}}
+    vendors = {"test-provider": {"url": f"http://127.0.0.1:{actual_port}", "key": "test-api-key"}}
     config_path = _create_test_config_with_flag(temp_dir, tiers, False)
     keys_path = _create_test_keys(temp_dir, vendors)
 
@@ -426,6 +381,7 @@ def test_disable_retry_count_tokens_false_retries():
     if not probe_ok:
         proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
         fail("Proxy server failed to start")
         return
@@ -439,8 +395,7 @@ def test_disable_retry_count_tokens_false_retries():
         resp.read()
         conn.close()
 
-        with count_lock:
-            total = request_count[0]
+        total = request_count[0]
 
         if total >= 2:
             pass_(f"count_tokens retried with flag=false (attempts={total})")
@@ -454,6 +409,7 @@ def test_disable_retry_count_tokens_false_retries():
         except subprocess.TimeoutExpired:
             proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
@@ -462,35 +418,10 @@ def test_disable_retry_count_tokens_path_anchoring():
     /v1/messages?x=count_tokens, /v1/messages/count_tokens_batch retry normally."""
     print("\n--- Test: Disable Retry Count Tokens (path anchoring) ---")
 
-    upstream_port = find_free_port()
     proxy_port = find_free_port()
-    request_count = [0]
-    count_lock = threading.Lock()
-
-    class FlakyPathHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            content_len = int(self.headers.get("Content-Length", 0))
-            if content_len > 0:
-                self.rfile.read(content_len)
-            with count_lock:
-                request_count[0] += 1
-                current = request_count[0]
-            if current <= 1:
-                self.send_response(503)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"error":"Service Unavailable"}')
-            else:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"id":"ok","type":"message"}')
-        def log_message(self, format, *args):
-            pass
-
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), FlakyPathHandler)
-    threading.Thread(target=mock_server.serve_forever, daemon=True).start()
-    time.sleep(0.3)
+    mock_server, request_count = _start_counting_flaky_upstream(
+        find_free_port(), 1)
+    actual_port = mock_server.server_address[1]
 
     temp_dir = tempfile.mkdtemp(prefix="proxy_drct_anchor_test_")
     tiers = {
@@ -498,7 +429,7 @@ def test_disable_retry_count_tokens_path_anchoring():
         "sonnet": {"provider": "test-provider", "model": "claude-sonnet-5"},
         "opus": {"provider": "test-provider", "model": "claude-opus-5"},
     }
-    vendors = {"test-provider": {"url": f"http://127.0.0.1:{upstream_port}", "key": "test-api-key"}}
+    vendors = {"test-provider": {"url": f"http://127.0.0.1:{actual_port}", "key": "test-api-key"}}
     config_path = _create_test_config_with_flag(temp_dir, tiers, True)
     keys_path = _create_test_keys(temp_dir, vendors)
 
@@ -534,6 +465,7 @@ def test_disable_retry_count_tokens_path_anchoring():
     if not probe_ok:
         proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
         fail("Proxy server failed to start")
         return
@@ -543,16 +475,14 @@ def test_disable_retry_count_tokens_path_anchoring():
         paths = ["/v1/messages", "/v1/messages?x=count_tokens", "/v1/messages/count_tokens_batch"]
         all_retried = True
         for p in paths:
-            with count_lock:
-                request_count[0] = 0
+            request_count[0] = 0
             body = json.dumps({"model": "sonnet", "messages": [{"role": "user", "content": "hi"}]})
             conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
             conn.request("POST", p, body=body, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
             resp.read()
             conn.close()
-            with count_lock:
-                attempts = request_count[0]
+            attempts = request_count[0]
             if attempts >= 2:
                 pass_(f"path '{p}' retried normally (attempts={attempts})")
             else:
@@ -560,8 +490,7 @@ def test_disable_retry_count_tokens_path_anchoring():
                 all_retried = False
 
         # The real count_tokens path must NOT retry
-        with count_lock:
-            request_count[0] = 0
+        request_count[0] = 0
         body = json.dumps({"model": "sonnet", "messages": [{"role": "user", "content": "hi"}]})
         conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
         conn.request("POST", "/v1/messages/count_tokens?beta=true", body=body,
@@ -569,8 +498,7 @@ def test_disable_retry_count_tokens_path_anchoring():
         resp = conn.getresponse()
         resp.read()
         conn.close()
-        with count_lock:
-            ct_attempts = request_count[0]
+        ct_attempts = request_count[0]
         if ct_attempts == 1:
             pass_("count_tokens path did NOT retry (exactly 1 attempt)")
         else:
@@ -583,6 +511,7 @@ def test_disable_retry_count_tokens_path_anchoring():
         except subprocess.TimeoutExpired:
             proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 

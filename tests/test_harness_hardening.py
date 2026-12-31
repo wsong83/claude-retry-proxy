@@ -38,6 +38,12 @@ PRE_ROUND_HARNESS_REF = "b55d058:tests/_harness.py"
 # The pre-round harness the spawn-cleanup pin's teeth proof must fail
 # against: a fixed commit — never HEAD, a branch, or a rev-parse expression.
 PRE_ROUND_HARNESS_REF_SPAWN_CLEANUP = "d44564c:tests/_harness.py"
+# The round-start commit the counting-flaky-stub pin's teeth proof baselines
+# against: a bare SHA literal (no ':'), composed with literal path suffixes
+# inside the argument-list git calls for the three pre-round files (the
+# harness plus both consumer files). Never HEAD, a branch, or a rev-parse
+# expression.
+PRE_ROUND_HARNESS_REF_FLAKY_STUB = "f1b437d"
 
 # Startup validation requires all three tiers (config.py), so every
 # fixture uses the same three-tier shape the admin tests use.
@@ -239,6 +245,38 @@ def test_bind_mock_server_fallback_plain_socket_occupier():
         occupier.close()
 
 
+def _call_name(call):
+    """attr/id name of a Call's func, else None."""
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return None
+
+
+def _git_show_pre_round(ref):
+    """Read a pre-round file from git without touching the worktree.
+
+    Argument-list form (never shell=True, never a composed shell string);
+    `ref` is a frozen literal the caller supplies — a bare round-start SHA
+    composed with a literal path suffix, or a path-qualified literal.
+    Returns (source, error): source is the git-show stdout on success,
+    error is a failure message (None on success).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "show", ref],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30)
+    except Exception as exc:
+        return None, ("teeth proof could not read the pre-round file from "
+                      "git: {}: {}".format(type(exc).__name__, exc))
+    if result.returncode != 0 or not result.stdout.strip():
+        return None, "teeth proof: git show {} failed (rc={}): {}".format(
+            ref, result.returncode, (result.stderr or "").strip())
+    return result.stdout, None
+
+
 def _wiring_pin_failures(source):
     """Run the no-reuse bind wiring-pin AST predicates over *source*.
 
@@ -268,13 +306,6 @@ def _wiring_pin_failures(source):
             nodes.extend(ast.walk(stmt))
         return nodes
 
-    def call_name(call):
-        if isinstance(call.func, ast.Name):
-            return call.func.id
-        if isinstance(call.func, ast.Attribute):
-            return call.func.attr
-        return None
-
     spine = funcs.get("_setup_sse_rewrite_case")
     if spine is None:
         failures.append("_setup_sse_rewrite_case not found")
@@ -282,7 +313,7 @@ def _wiring_pin_failures(source):
         spine_ok = False
         for node in executable(spine):
             if (isinstance(node, ast.Call)
-                    and call_name(node) == "_bind_mock_server"):
+                    and _call_name(node) == "_bind_mock_server"):
                 for kw in node.keywords:
                     if (kw.arg == "server_cls"
                             and isinstance(kw.value, ast.Name)
@@ -312,13 +343,13 @@ def _wiring_pin_failures(source):
             for stmt in branch.body:
                 branch_nodes.extend(ast.walk(stmt))
             if not any(isinstance(n, ast.Call)
-                       and call_name(n) == "_NoReuseHTTPServer"
+                       and _call_name(n) == "_NoReuseHTTPServer"
                        for n in branch_nodes):
                 failures.append(
                     "caller_owns_ports branch does not construct "
                     "_NoReuseHTTPServer")
             if not any(isinstance(n, ast.Call)
-                       and call_name(n) == "_bind_collision"
+                       and _call_name(n) == "_bind_collision"
                        for n in branch_nodes):
                 failures.append(
                     "caller_owns_ports branch does not call _bind_collision")
@@ -376,21 +407,11 @@ def test_no_reuse_bind_wiring_pinned():
     pass_("worktree PASS: spine server_cls=_NoReuseHTTPServer, branch-scoped "
           "no-reuse/_bind_collision, server_cls(...) at both bind sites")
 
-    try:
-        result = subprocess.run(
-            ["git", "show", PRE_ROUND_HARNESS_REF],
-            cwd=REPO_ROOT, capture_output=True, text=True,
-            encoding="utf-8", timeout=30)
-    except Exception as exc:
-        fail("teeth proof could not read the pre-round harness from git: "
-             "{}: {}".format(type(exc).__name__, exc))
+    pre_round_source, error = _git_show_pre_round(PRE_ROUND_HARNESS_REF)
+    if error is not None:
+        fail(error)
         return
-    if result.returncode != 0 or not result.stdout.strip():
-        fail("teeth proof: git show {} failed (rc={}): {}".format(
-            PRE_ROUND_HARNESS_REF, result.returncode,
-            (result.stderr or "").strip()))
-        return
-    pre_round_failures = _wiring_pin_failures(result.stdout)
+    pre_round_failures = _wiring_pin_failures(pre_round_source)
     if not pre_round_failures:
         fail("teeth proof: the pin PASSES the pre-round harness ({}) — it "
              "cannot distinguish the two trees".format(PRE_ROUND_HARNESS_REF))
@@ -433,13 +454,6 @@ def _spawn_cleanup_pin_failures(source):
                 continue
             nodes.extend(ast.walk(stmt))
         return nodes
-
-    def call_name(call):
-        if isinstance(call.func, ast.Name):
-            return call.func.id
-        if isinstance(call.func, ast.Attribute):
-            return call.func.attr
-        return None
 
     def is_ms_server_call(call):
         """attr name for `ms["server"].<attr>(...)`, else None."""
@@ -625,7 +639,7 @@ def _spawn_cleanup_pin_failures(source):
                         "cleanup closure's evidence else branch lacks "
                         "shutil.rmtree")
             if not any(isinstance(n, ast.Call)
-                       and call_name(n) == "_remove_test_state_file"
+                       and _call_name(n) == "_remove_test_state_file"
                        for n in cnodes):
                 failures.append(
                     "cleanup closure does not call _remove_test_state_file()")
@@ -736,21 +750,12 @@ def test_spawn_cleanup_wiring_pinned():
           "failure branch, three ordered delegations, one-copy policy "
           "anchors, unchanged return tuples")
 
-    try:
-        result = subprocess.run(
-            ["git", "show", PRE_ROUND_HARNESS_REF_SPAWN_CLEANUP],
-            cwd=REPO_ROOT, capture_output=True, text=True,
-            encoding="utf-8", timeout=30)
-    except Exception as exc:
-        fail("teeth proof could not read the pre-round harness from git: "
-             "{}: {}".format(type(exc).__name__, exc))
+    pre_round_source, error = _git_show_pre_round(
+        PRE_ROUND_HARNESS_REF_SPAWN_CLEANUP)
+    if error is not None:
+        fail(error)
         return
-    if result.returncode != 0 or not result.stdout.strip():
-        fail("teeth proof: git show {} failed (rc={}): {}".format(
-            PRE_ROUND_HARNESS_REF_SPAWN_CLEANUP, result.returncode,
-            (result.stderr or "").strip()))
-        return
-    pre_round_failures = _spawn_cleanup_pin_failures(result.stdout)
+    pre_round_failures = _spawn_cleanup_pin_failures(pre_round_source)
     if not pre_round_failures:
         fail("teeth proof: the pin PASSES the pre-round harness ({}) — it "
              "cannot distinguish the two trees".format(
@@ -760,6 +765,489 @@ def test_spawn_cleanup_wiring_pinned():
           "worktree PASSes".format(
               PRE_ROUND_HARNESS_REF_SPAWN_CLEANUP, len(pre_round_failures),
               "; ".join(pre_round_failures)))
+
+
+_STUB_HANDLER_CLASSES = (
+    "FlakyHandler",
+    "CountTokensFlakyHandler",
+    "FlakyPathHandler",
+    "FlakyTraceHandler",
+)
+_COUNT_TOKENS_FLAKY_FUNCTIONS = (
+    "test_disable_retry_count_tokens_normal_path_unaffected",
+    "test_disable_retry_count_tokens_false_retries",
+    "test_disable_retry_count_tokens_path_anchoring",
+)
+
+
+def _counting_flaky_factory_failures(source):
+    """Run the counting-flaky-upstream factory AST predicates over *source*.
+
+    Parses once and matches structural nodes only — never regex over
+    unparsed text. Returns a list of failure strings (empty = pinned):
+    _start_counting_flaky_upstream is defined exactly once with parameters
+    (preferred_port, fail_first); it binds through _bind_mock_server(...,
+    server_cls=_NoReuseHTTPServer); its body carries both response byte
+    strings, the lock-guarded request_count[0] += 1 increment, the entry
+    validation (ValueError on non-int/bool/negative fail_first and
+    out-of-range preferred_port), the serve thread, the sleep(0.3)
+    readiness, and returns (mock_server, request_count).
+    """
+    failures = []
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return ["syntax error parsing harness source: {}".format(exc)]
+    funcs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    factories = [f for f in funcs
+                 if f.name == "_start_counting_flaky_upstream"]
+    if len(factories) != 1:
+        failures.append(
+            "_start_counting_flaky_upstream must be defined exactly once "
+            "(found {})".format(len(factories)))
+        return failures
+    factory = factories[0]
+    params = [a.arg for a in factory.args.args]
+    if params != ["preferred_port", "fail_first"]:
+        failures.append(
+            "_start_counting_flaky_upstream parameters are {} (expected "
+            "['preferred_port', 'fail_first'])".format(params))
+    nodes = list(ast.walk(factory))
+
+    bind_ok = False
+    for n in nodes:
+        if (isinstance(n, ast.Call)
+                and _call_name(n) == "_bind_mock_server"):
+            for kw in n.keywords:
+                if (kw.arg == "server_cls"
+                        and isinstance(kw.value, ast.Name)
+                        and kw.value.id == "_NoReuseHTTPServer"):
+                    bind_ok = True
+    if not bind_ok:
+        failures.append(
+            "_start_counting_flaky_upstream does not call _bind_mock_server("
+            "..., server_cls=_NoReuseHTTPServer)")
+
+    byte_strings = set()
+    for n in nodes:
+        if isinstance(n, ast.Constant) and isinstance(n.value, bytes):
+            byte_strings.add(n.value)
+    for wanted in (b'{"error":"Service Unavailable"}',
+                   b'{"id":"ok","type":"message"}'):
+        if wanted not in byte_strings:
+            failures.append(
+                "factory body lacks the response byte string {!r}".format(
+                    wanted))
+
+    increment_ok = False
+    for n in nodes:
+        if not isinstance(n, ast.With):
+            continue
+        for item in n.items:
+            if not isinstance(item.context_expr, ast.Name):
+                continue
+            for stmt in n.body:
+                for m in ast.walk(stmt):
+                    if (isinstance(m, ast.AugAssign)
+                            and isinstance(m.op, ast.Add)
+                            and isinstance(m.target, ast.Subscript)
+                            and isinstance(m.target.value, ast.Name)
+                            and m.target.value.id == "request_count"
+                            and isinstance(m.target.slice, ast.Constant)
+                            and m.target.slice.value == 0
+                            and isinstance(m.value, ast.Constant)
+                            and m.value.value == 1):
+                        increment_ok = True
+    if not increment_ok:
+        failures.append(
+            "factory body lacks the lock-guarded request_count[0] += 1 "
+            "increment")
+
+    value_errors = 0
+    has_bool_guard = False
+    has_isinstance = False
+    has_65535 = False
+    has_negative_check = False
+    for n in nodes:
+        if (isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call)
+                and _call_name(n.exc) == "ValueError"):
+            value_errors += 1
+        if isinstance(n, ast.Name) and n.id == "bool":
+            has_bool_guard = True
+        if isinstance(n, ast.Call) and _call_name(n) == "isinstance":
+            has_isinstance = True
+        if isinstance(n, ast.Constant) and n.value == 65535:
+            has_65535 = True
+        if (isinstance(n, ast.Compare)
+                and any(isinstance(op, ast.Lt) for op in n.ops)
+                and any(isinstance(c, ast.Constant) and c.value == 0
+                        for c in n.comparators)):
+            has_negative_check = True
+    if value_errors < 2:
+        failures.append(
+            "factory body raises ValueError {} time(s) (expected >= 2 entry "
+            "validations)".format(value_errors))
+    if not has_bool_guard:
+        failures.append("factory entry validation does not exclude bool")
+    if not has_isinstance:
+        failures.append("factory entry validation does not use isinstance")
+    if not has_65535:
+        failures.append(
+            "factory entry validation lacks the 0-65535 preferred_port bound")
+    if not has_negative_check:
+        failures.append(
+            "factory entry validation lacks the negative fail_first check")
+
+    sleep_ok = False
+    for n in nodes:
+        if (isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "sleep"
+                and isinstance(n.func.value, ast.Name)
+                and n.func.value.id == "time"
+                and n.args
+                and isinstance(n.args[0], ast.Constant)
+                and n.args[0].value == 0.3):
+            sleep_ok = True
+    if not sleep_ok:
+        failures.append("factory body lacks the time.sleep(0.3) readiness")
+
+    thread_ok = False
+    for n in nodes:
+        if isinstance(n, ast.Call) and _call_name(n) == "Thread":
+            thread_ok = True
+    if not thread_ok:
+        failures.append("factory body does not start the serve thread")
+
+    return_ok = False
+    for stmt in factory.body:
+        if (isinstance(stmt, ast.Return)
+                and isinstance(stmt.value, ast.Tuple)):
+            names = [e.id if isinstance(e, ast.Name) else None
+                     for e in stmt.value.elts]
+            if names == ["mock_server", "request_count"]:
+                return_ok = True
+    if not return_ok:
+        failures.append(
+            "factory does not return (mock_server, request_count)")
+    return failures
+
+
+def _harness_imported_names(tree):
+    """Names imported from _harness at module level."""
+    names = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "_harness":
+            for alias in node.names:
+                names.add(alias.name)
+    return names
+
+
+def _is_server_address_port(expr):
+    """True for `mock_server.server_address[1]`."""
+    return (isinstance(expr, ast.Subscript)
+            and isinstance(expr.value, ast.Attribute)
+            and expr.value.attr == "server_address"
+            and isinstance(expr.value.value, ast.Name)
+            and expr.value.value.id == "mock_server"
+            and isinstance(expr.slice, ast.Constant)
+            and expr.slice.value == 1)
+
+
+def _port_aliases(func):
+    """Names assigned solely from mock_server.server_address[1]."""
+    from_port = set()
+    otherwise = set()
+    for n in ast.walk(func):
+        if isinstance(n, ast.Assign):
+            for target in n.targets:
+                if isinstance(target, ast.Name):
+                    if _is_server_address_port(n.value):
+                        from_port.add(target.id)
+                    else:
+                        otherwise.add(target.id)
+        elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
+            otherwise.add(n.target.id)
+    return from_port - otherwise
+
+
+def _url_port_expressions(func):
+    """FormattedValue exprs of f-strings building http://127.0.0.1:<port>."""
+    exprs = []
+    for n in ast.walk(func):
+        if not isinstance(n, ast.JoinedStr):
+            continue
+        text = "".join(v.value for v in n.values
+                       if isinstance(v, ast.Constant)
+                       and isinstance(v.value, str))
+        if "http://127.0.0.1:" not in text:
+            continue
+        for v in n.values:
+            if isinstance(v, ast.FormattedValue):
+                exprs.append(v.value)
+    return exprs
+
+
+def _counting_flaky_function_failures(label, name, func):
+    """Per-function predicates for one converted consumer function.
+
+    Scoped to the function node only: the factory call's first argument
+    comes from find_free_port(); every http://127.0.0.1:<port> URL port
+    expression is mock_server.server_address[1] or a name solely assigned
+    from it; no `upstream_port = find_free_port()` binding remains; no
+    count_lock name remains.
+    """
+    failures = []
+    nodes = list(ast.walk(func))
+
+    factory_calls = []
+    for n in nodes:
+        if (isinstance(n, ast.Call)
+                and _call_name(n) == "_start_counting_flaky_upstream"):
+            factory_calls.append(n)
+    if len(factory_calls) != 1:
+        failures.append(
+            "{}.{} calls _start_counting_flaky_upstream {} time(s) "
+            "(expected 1)".format(label, name, len(factory_calls)))
+    else:
+        call = factory_calls[0]
+        first = call.args[0] if call.args else None
+        direct = (isinstance(first, ast.Call)
+                  and isinstance(first.func, ast.Name)
+                  and first.func.id == "find_free_port")
+        via_name = False
+        if isinstance(first, ast.Name):
+            for n in nodes:
+                if (isinstance(n, ast.Assign)
+                        and len(n.targets) == 1
+                        and isinstance(n.targets[0], ast.Name)
+                        and n.targets[0].id == first.id
+                        and isinstance(n.value, ast.Call)
+                        and isinstance(n.value.func, ast.Name)
+                        and n.value.func.id == "find_free_port"):
+                    via_name = True
+        if not (direct or via_name):
+            failures.append(
+                "{}.{}: factory call's first argument does not come from "
+                "find_free_port()".format(label, name))
+
+    aliases = _port_aliases(func)
+    port_exprs = _url_port_expressions(func)
+    if not port_exprs:
+        failures.append(
+            "{}.{}: no http://127.0.0.1:<port> URL found".format(label, name))
+    for expr in port_exprs:
+        if _is_server_address_port(expr):
+            continue
+        if isinstance(expr, ast.Name) and expr.id in aliases:
+            continue
+        failures.append(
+            "{}.{}: upstream URL port expression is not "
+            "mock_server.server_address[1] (or an alias solely assigned "
+            "from it)".format(label, name))
+
+    for n in nodes:
+        if (isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+                and n.targets[0].id == "upstream_port"
+                and isinstance(n.value, ast.Call)
+                and isinstance(n.value.func, ast.Name)
+                and n.value.func.id == "find_free_port"):
+            failures.append(
+                "{}.{}: still binds upstream_port = find_free_port()".format(
+                    label, name))
+            break
+
+    if any(isinstance(n, ast.Name) and n.id == "count_lock" for n in nodes):
+        failures.append(
+            "{}.{}: still references count_lock (the factory owns the "
+            "lock)".format(label, name))
+    return failures
+
+
+def _counting_flaky_consumer_failures(count_tokens_source, trace_source):
+    """Run the counting-flaky-stub consumer AST predicates over both sources.
+
+    Returns a list of failure strings (empty = pinned): neither file defines
+    the four retired inline stub classes; both import
+    _start_counting_flaky_upstream from _harness; the exempt
+    CountTokens503Handler stays inline in test_retry_streaming_count_tokens.py
+    and its test binds it through _bind_mock_server(...,
+    server_cls=_NoReuseHTTPServer) with its own count_lock; no raw
+    ThreadingHTTPServer construction remains in that file; and the four
+    named converted functions pass the per-function predicates.
+    """
+    failures = []
+    sources = {}
+    for label, source in (("test_retry_streaming_count_tokens.py",
+                           count_tokens_source),
+                          ("test_trace.py", trace_source)):
+        try:
+            sources[label] = ast.parse(source)
+        except SyntaxError as exc:
+            failures.append("syntax error parsing {}: {}".format(label, exc))
+    if failures:
+        return failures
+    ct_tree = sources["test_retry_streaming_count_tokens.py"]
+    tr_tree = sources["test_trace.py"]
+
+    for label, tree in (("test_retry_streaming_count_tokens.py", ct_tree),
+                        ("test_trace.py", tr_tree)):
+        defined = set()
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.ClassDef, ast.FunctionDef)):
+                defined.add(n.name)
+        for stub in _STUB_HANDLER_CLASSES:
+            if stub in defined:
+                failures.append(
+                    "{} still defines the inline stub {}".format(label, stub))
+        if "_start_counting_flaky_upstream" not in _harness_imported_names(
+                tree):
+            failures.append(
+                "{} does not import _start_counting_flaky_upstream from "
+                "_harness".format(label))
+
+    if not any(isinstance(n, ast.ClassDef) and n.name == "CountTokens503Handler"
+               for n in ast.walk(ct_tree)):
+        failures.append(
+            "test_retry_streaming_count_tokens.py no longer defines the "
+            "exempt inline CountTokens503Handler")
+    for n in ast.walk(ct_tree):
+        if (isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "ThreadingHTTPServer"):
+            failures.append(
+                "test_retry_streaming_count_tokens.py still constructs a raw "
+                "ThreadingHTTPServer (all five launches must be converted)")
+            break
+
+    ct_funcs = {n.name: n for n in ct_tree.body
+                if isinstance(n, ast.FunctionDef)}
+    tr_funcs = {n.name: n for n in tr_tree.body
+                if isinstance(n, ast.FunctionDef)}
+    targets = [
+        ("test_retry_streaming_count_tokens.py", ct_funcs, name)
+        for name in _COUNT_TOKENS_FLAKY_FUNCTIONS
+    ] + [("test_trace.py", tr_funcs, "test_retry_trace_event_enriched")]
+    for label, funcs, name in targets:
+        func = funcs.get(name)
+        if func is None:
+            failures.append("{} does not define {}".format(label, name))
+            continue
+        failures.extend(_counting_flaky_function_failures(label, name, func))
+
+    exempt = ct_funcs.get("test_disable_retry_count_tokens_503")
+    if exempt is None:
+        failures.append(
+            "test_retry_streaming_count_tokens.py does not define "
+            "test_disable_retry_count_tokens_503")
+    else:
+        bind_ok = False
+        for n in ast.walk(exempt):
+            if (isinstance(n, ast.Call)
+                    and _call_name(n) == "_bind_mock_server"):
+                for kw in n.keywords:
+                    if (kw.arg == "server_cls"
+                            and isinstance(kw.value, ast.Name)
+                            and kw.value.id == "_NoReuseHTTPServer"):
+                        bind_ok = True
+        if not bind_ok:
+            failures.append(
+                "test_disable_retry_count_tokens_503 does not bind its "
+                "exempt handler through _bind_mock_server(..., "
+                "server_cls=_NoReuseHTTPServer)")
+        if not any(isinstance(n, ast.Name) and n.id == "count_lock"
+                   for n in ast.walk(exempt)):
+            failures.append(
+                "test_disable_retry_count_tokens_503 lost its own inline "
+                "count_lock")
+    return failures
+
+
+def test_counting_flaky_stub_wiring_pinned():
+    """The durable AST wiring pin over the counting-flaky-upstream
+    consolidation (plan 2026-12-31-flaky-upstream-stub-dedup): one
+    _start_counting_flaky_upstream factory in tests/_harness.py over
+    _bind_mock_server(..., server_cls=_NoReuseHTTPServer), the four converted
+    consumer functions delegating to it with the URL repointed from
+    mock_server.server_address[1] and no count_lock left, the exempt
+    CountTokens503Handler still inline with its converted launch, and both
+    consumer files importing the factory add-only. Teeth proof: the same
+    predicates must FAIL on all three pre-round files parsed from git at the
+    bare-SHA constant (composed with literal path suffixes, never HEAD or a
+    rev-parse expression), and a pre-round snapshot that does not parse is a
+    teeth-proof SETUP ERROR, never a successful pre-round pin failure."""
+    print("\n--- Test: Harness Counting Flaky Stub Wiring Pinned ---")
+    harness_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "_harness.py")
+    count_tokens_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "test_retry_streaming_count_tokens.py")
+    trace_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "test_trace.py")
+    with open(harness_path, "r", encoding="utf-8") as handle:
+        harness_source = handle.read()
+    with open(count_tokens_path, "r", encoding="utf-8") as handle:
+        count_tokens_source = handle.read()
+    with open(trace_path, "r", encoding="utf-8") as handle:
+        trace_source = handle.read()
+
+    worktree_failures = (
+        _counting_flaky_factory_failures(harness_source)
+        + _counting_flaky_consumer_failures(
+            count_tokens_source, trace_source))
+    if worktree_failures:
+        fail("worktree FAILs the counting-flaky-stub wiring pin: {}".format(
+            "; ".join(worktree_failures)))
+        return
+    pass_("worktree PASS: one counting-flaky-upstream factory, four "
+          "delegations with URL repoint and no count_lock, exempt handler "
+          "inline with its converted launch")
+
+    pre_sources = {}
+    for rel, ref in (
+            ("tests/_harness.py",
+             PRE_ROUND_HARNESS_REF_FLAKY_STUB + ":tests/_harness.py"),
+            ("tests/test_retry_streaming_count_tokens.py",
+             PRE_ROUND_HARNESS_REF_FLAKY_STUB
+             + ":tests/test_retry_streaming_count_tokens.py"),
+            ("tests/test_trace.py",
+             PRE_ROUND_HARNESS_REF_FLAKY_STUB + ":tests/test_trace.py")):
+        source, error = _git_show_pre_round(ref)
+        if error is not None:
+            fail(error)
+            return
+        try:
+            ast.parse(source)
+        except SyntaxError as exc:
+            raise RuntimeError(
+                "teeth proof SETUP ERROR: pre-round {} ({}) does not parse: "
+                "{}".format(rel, ref, exc)) from exc
+        pre_sources[rel] = source
+
+    pre_harness_failures = _counting_flaky_factory_failures(
+        pre_sources["tests/_harness.py"])
+    pre_consumer_failures = _counting_flaky_consumer_failures(
+        pre_sources["tests/test_retry_streaming_count_tokens.py"],
+        pre_sources["tests/test_trace.py"])
+    if not pre_harness_failures:
+        fail("teeth proof: the harness predicate PASSES the pre-round "
+             "harness ({}:{}) — it cannot distinguish the two trees".format(
+                 PRE_ROUND_HARNESS_REF_FLAKY_STUB, "tests/_harness.py"))
+        return
+    if not pre_consumer_failures:
+        fail("teeth proof: the consumer predicate PASSES the pre-round "
+             "consumer files ({}:{}) — it cannot distinguish the two "
+             "trees".format(PRE_ROUND_HARNESS_REF_FLAKY_STUB,
+                            "tests/test_retry_streaming_count_tokens.py"))
+        return
+    pass_("teeth proof: pre-round {} FAILs both the harness-side ({} "
+          "failures: {}) and the consumer-side ({} failures: {}); worktree "
+          "PASSes".format(
+              PRE_ROUND_HARNESS_REF_FLAKY_STUB,
+              len(pre_harness_failures), "; ".join(pre_harness_failures),
+              len(pre_consumer_failures), "; ".join(pre_consumer_failures)))
 
 
 ALL_TESTS = [
@@ -779,6 +1267,8 @@ ALL_TESTS = [
      test_no_reuse_bind_wiring_pinned),
     ("harness-spawn-cleanup-wiring-pinned",
      test_spawn_cleanup_wiring_pinned),
+    ("harness-counting-flaky-stub-wiring-pinned",
+     test_counting_flaky_stub_wiring_pinned),
 ]
 
 

@@ -26,6 +26,7 @@ from _harness import (
     _drain_child_stderr,
     _mode_tiers,
     _send_proxy_request,
+    _start_counting_flaky_upstream,
     _start_mode_proxy,
     _trace_events_named,
     fail,
@@ -691,35 +692,9 @@ def test_retry_trace_event_enriched():
     """Retry trace events include model, provider, request_id."""
     print("\n--- Test: Retry Trace Event Enriched ---")
 
-    upstream_port = find_free_port()
     proxy_port = find_free_port()
-    request_count = [0]
-    count_lock = threading.Lock()
-
-    class FlakyTraceHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            content_len = int(self.headers.get("Content-Length", 0))
-            if content_len > 0:
-                self.rfile.read(content_len)
-            with count_lock:
-                request_count[0] += 1
-                current = request_count[0]
-            if current <= 1:
-                self.send_response(503)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"error":"Service Unavailable"}')
-            else:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"id":"ok","type":"message"}')
-        def log_message(self, format, *args):
-            pass
-
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), FlakyTraceHandler)
-    threading.Thread(target=mock_server.serve_forever, daemon=True).start()
-    time.sleep(0.3)
+    mock_server, _ = _start_counting_flaky_upstream(find_free_port(), 1)
+    actual_port = mock_server.server_address[1]
 
     temp_dir = tempfile.mkdtemp(prefix="proxy_drct_trace_test_")
     tiers = {
@@ -727,7 +702,7 @@ def test_retry_trace_event_enriched():
         "sonnet": {"provider": "test-provider", "model": "claude-sonnet-5"},
         "opus": {"provider": "test-provider", "model": "claude-opus-5"},
     }
-    vendors = {"test-provider": {"url": f"http://127.0.0.1:{upstream_port}", "key": "test-api-key"}}
+    vendors = {"test-provider": {"url": f"http://127.0.0.1:{actual_port}", "key": "test-api-key"}}
     config_path = _create_test_config_with_flag(temp_dir, tiers, None)  # no flag
     keys_path = _create_test_keys(temp_dir, vendors)
 
@@ -767,6 +742,7 @@ def test_retry_trace_event_enriched():
     if not probe_ok:
         proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
         fail("Proxy server failed to start")
         return
@@ -812,6 +788,7 @@ def test_retry_trace_event_enriched():
         except subprocess.TimeoutExpired:
             proc.kill()
         mock_server.shutdown()
+        mock_server.server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 

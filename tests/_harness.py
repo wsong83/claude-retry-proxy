@@ -1337,6 +1337,76 @@ def _start_streaming_mock_upstream(port, req_list, handler_fn):
     return server
 
 
+def _start_counting_flaky_upstream(preferred_port, fail_first):
+    """Start a counted-failure mock upstream: fail_first 503s, then 200.
+
+    The one factory for the four counted-failure stub handlers (plan
+    2026-12-31-flaky-upstream-stub-dedup). Each request's declared body is
+    read, a lock-guarded request counter is incremented, and the response is
+    503 with {"error":"Service Unavailable"} while the running count is
+    <= fail_first, else 200 with {"id":"ok","type":"message"}. So N = N
+    503s followed by a 200, and 0 = never 503.
+
+    Binds through _bind_mock_server with the explicit no-reuse server class
+    (_NoReuseHTTPServer: a bind over an in-use port must fail loudly on every
+    platform), starts the serve_forever thread, and keeps the 0.3 s readiness
+    sleep inside. Teardown is the caller's: mock_server.shutdown() followed by
+    mock_server.server_close(). A non-collision OSError from _bind_mock_server
+    propagates by design (same as the _setup_sse_rewrite_case spine).
+
+    Entry validation (ValueError at factory entry, never a lazy TypeError
+    inside the handler thread): fail_first must be an int (bool excluded)
+    >= 0; preferred_port must be an int in 0-65535 (a find_free_port()
+    result).
+
+    Returns (mock_server, request_count). request_count is the shared [0]
+    list the handler increments under the factory's internal lock; callers
+    read it and may reset request_count[0] between sequential requests (the
+    handler increments before writing its response, and each client request
+    completes before the next one starts, so the unsynchronized caller
+    reads/resets are race-free).
+    """
+    if (isinstance(fail_first, bool) or not isinstance(fail_first, int)
+            or fail_first < 0):
+        raise ValueError(
+            "fail_first must be an int >= 0 (bool excluded), got {!r}".format(
+                fail_first))
+    if (isinstance(preferred_port, bool)
+            or not isinstance(preferred_port, int)
+            or not 0 <= preferred_port <= 65535):
+        raise ValueError(
+            "preferred_port must be an int in 0-65535, got {!r}".format(
+                preferred_port))
+    request_count = [0]
+    count_lock = threading.Lock()
+
+    class CountingFlakyHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            content_len = int(self.headers.get("Content-Length", 0))
+            if content_len > 0:
+                self.rfile.read(content_len)
+            with count_lock:
+                request_count[0] += 1
+                current = request_count[0]
+            if current <= fail_first:
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"Service Unavailable"}')
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"id":"ok","type":"message"}')
+
+        def log_message(self, format, *args):
+            pass
+
+    mock_server = _bind_mock_server(
+        CountingFlakyHandler, preferred_port, server_cls=_NoReuseHTTPServer)
+    threading.Thread(target=mock_server.serve_forever, daemon=True).start()
+    time.sleep(0.3)
+    return mock_server, request_count
 
 
 def _start_admin_proxy(tiers, vendors, models=None, extra_env=None,

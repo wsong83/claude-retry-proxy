@@ -121,14 +121,19 @@ fixture builder and every direct mock call site binds first and builds the vendo
 port the server actually owns (<code>server.server_address[1]</code>); the builders' and direct
 sites' mock binds go through <code>_bind_mock_server</code> (preferred-first, ephemeral
 fallback), and the proxy spawn goes through <code>_spawn_proxy_with_bind_retry</code>. Two
-deliberate exceptions: the handful of raw test-local <code>ThreadingHTTPServer</code> mocks that
-never pass through a builder (kept as an accepted residual — they hold their ports for a single
-test and are torn down with it), and
+deliberate exceptions: the remaining raw test-local <code>ThreadingHTTPServer</code>
+mock-upstream binds across the suite that never pass through a builder (kept as an accepted
+residual — they hold their ports for a single test and are torn down with it; the
+counted-failure stub sites left this set for the <code>_start_counting_flaky_upstream</code>
+factory, plan 2026-12-31-flaky-upstream-stub-dedup, and the three in
+<code>test_trace.py</code> are recorded as the <code>trace-inline-mock-residual</code>
+deferral), and
 <code>_setup_tier_routing_test</code>'s <code>caller_owns_ports=True</code> mode, used by the
 model-rewrite tests that pre-bind their own listener on the vendor port — there the
 helper's own bind is skipped on collision because the caller's listener <em>is</em> the upstream.
-Second, <em>teardown closes listeners</em>: every harness teardown site (and the six direct-site
-teardowns this plan touched) calls <code>server_close()</code> after <code>shutdown()</code>;
+Second, <em>teardown closes listeners</em>: every harness teardown site (and the direct-site
+teardowns the 2026-11-13 and 2026-12-31 harness plans converted, the counted-failure stub
+sites' teardowns included) calls <code>server_close()</code> after <code>shutdown()</code>;
 test-local listeners at other sites are an accepted residual. And a <em>failed</em> test now
 preserves its evidence instead of deleting it: the wrapper <code>cleanup()</code> closures keep
 the temp dir, the trace file, and a <code>proxy-stderr.log</code> dump of the child's buffered
@@ -267,7 +272,16 @@ not carried — recount on demand with the command above, or read the aggregator
         spawn helpers' <code>_make_spawn_cleanup</code> factory delegation — ordered
         arguments, no nested <code>def cleanup</code>, the closure-scoped failure branch,
         and the one-copy policy-comment anchors (same git-based teeth structure, its own
-        pre-round constant)</td></tr>
+        pre-round constant); the 2026-12-31 counting-flaky-stub addition
+        (plan 2026-12-31-flaky-upstream-stub-dedup): the AST wiring-pin over the
+        counted-failure upstream-stub consolidation — exactly one
+        <code>_start_counting_flaky_upstream</code> factory bound through
+        <code>_bind_mock_server</code>/<code>_NoReuseHTTPServer</code> with entry validation,
+        the four delegations sourcing vendor URLs from <code>server_address[1]</code> with no
+        <code>count_lock</code> left in the converted functions, the exempt always-503 handler
+        still inline with its converted launch, and the three-file pre-round teeth proof
+        (bare-SHA constant with literal path-suffix composition; a pre-round parse failure is
+        a setup error, not a counted pre-round FAIL)</td></tr>
 <tr><td><code>test_lifecycle.py</code></td>
     <td>The lifecycle entry-surface pins (added 2026-11-24, plan
         2026-11-24-extract-server-lifecycle): <code>lifecycle.run_server</code>'s required
@@ -309,7 +323,11 @@ not carried — recount on demand with the command above, or read the aggregator
     <td><strong>Not a test module.</strong> Shared helpers, isolation setup, proxy lifecycle;
         the three spawn helpers' teardown closures are consolidated into the shared
         <code>_make_spawn_cleanup</code> factory (2026-12-31, plan
-        2026-12-31-harness-cleanup-dedup).</td></tr>
+        2026-12-31-harness-cleanup-dedup), and the counted-failure flaky-stub tests' mock
+        upstreams are served by the shared <code>_start_counting_flaky_upstream</code>
+        factory binding through <code>_bind_mock_server</code> with
+        <code>_NoReuseHTTPServer</code> (2026-12-31, plan
+        2026-12-31-flaky-upstream-stub-dedup).</td></tr>
 <tr><td><code>test_claude_proxy.py</code></td>
     <td><strong>Not a test module.</strong> The aggregator and CLI entry point.</td></tr>
 </table>
@@ -1178,8 +1196,9 @@ attribute <code>winerror</code> 10048 matches via the winerror arm independently
 errno arm, and a non-collision errno (<code>EBADF</code>) does not.</li>
 <li><code>test_no_reuse_httpserver_contract</code>: the portable class-contract pin —
 <code>_NoReuseHTTPServer.allow_reuse_address</code> is <code>False</code> on every platform,
-the no-hijack policy behind the caller-owns-ports probe bind and the SSE-rewrite spine's
-delegated bind.</li>
+the no-hijack policy behind the caller-owns-ports probe bind, the SSE-rewrite spine's
+delegated bind, and the counted-flaky-stub factory's bind (added as a consumer by
+plan 2026-12-31-flaky-upstream-stub-dedup).</li>
 <li><code>test_bind_mock_server_fallback_plain_socket_occupier</code>: a plain socket
 (no <code>SO_REUSEADDR</code>) holding the preferred port — the fallback lands ephemeral
 and teardown is <code>server_close()</code> only (<code>shutdown()</code> on a server whose
@@ -1202,6 +1221,18 @@ trace_file)</code> in the factory's parameter order with no nested <code>def
 cleanup</code> left, byte-verbatim helper return tuples, and the one-copy anchors (both
 policy comments and the executable condition exactly once); a git-based teeth proof
 parses the pre-round harness (<code>d44564c</code>) and asserts it FAILs the pin while
+the worktree PASSes.</li>
+<li><code>test_counting_flaky_stub_wiring_pinned</code> (added 2026-12-31): the AST wiring-pin
+over the counted-failure upstream-stub consolidation — exactly one
+<code>_start_counting_flaky_upstream</code> factory (bound through
+<code>_bind_mock_server</code> with <code>server_cls=_NoReuseHTTPServer</code>, entry-validated,
+serve thread and readiness sleep inside, returning the server and the shared request counter),
+the four delegations sourcing their vendor URLs from <code>server_address[1]</code> with no
+<code>count_lock</code> left in the converted functions, the exempt always-503 handler still
+inline with its own counter and converted launch, and a git-based teeth proof composing a
+bare-SHA pre-round constant with literal path suffixes over all three pre-round files (a
+pre-round parse failure is a teeth-proof setup error, never a counted pre-round FAIL);
+asserts the pre-round tree FAILs both the harness-side and the consumer-side predicates while
 the worktree PASSes.</li>
 </ul>
 
@@ -1319,7 +1350,7 @@ hand-rolling setup. The ones you are most likely to need:</p>
 <tr><td><code>proxy_status()</code></td><td>Read the recorded state</td></tr>
 <tr><td><code>find_free_port()</code></td><td>Pick an unused port — always prefer this over a hard-coded one. The returned port is <strong>unowned until something binds it</strong>: the probe binds <code>:0</code>, reads the port, and closes, so between that close and the caller's real bind a neighbour can take it. Mocks never bind a probed port directly — they go through <code>_bind_mock_server</code>, and any URL carrying the port is built <em>after</em> the bind from <code>server.server_address[1]</code> (added 2026-11-13, plan 2026-11-12-test-harness-port-hardening).</td></tr>
 <tr><td><code>_MockHTTPServer</code> + <code>_bind_mock_server(handler_cls, preferred_port, server_cls=_MockHTTPServer)</code></td>
-    <td>The mock-listener bind path (added 2026-11-13; shared predicate + <code>server_cls</code> added 2026-12-31, plan 2026-12-31-test-bind-hazard-hardening). <code>_MockHTTPServer</code> is a <code>ThreadingHTTPServer</code> with POSIX-only <code>allow_reuse_address</code> (mirroring the proxy's own <code>_ProxyHTTPServer</code>; http.server's default permits a second listener on an occupied port on Windows, which would defeat the fallback). <code>_bind_mock_server</code> binds preferred-port-first and falls back to an ephemeral port when the refusal matches the shared predicate <code>_bind_collision(exc)</code> (<code>errno.EADDRINUSE</code> or <code>winerror</code> 10048) — removing the intermittent <code>[Errno 98]</code> setup crashes — and every fixture that embeds the port in a config/keys URL must read back <code>server.server_address[1]</code> and use that. <code>server_cls</code> swaps the bound class: the harness's <code>_NoReuseHTTPServer</code> (<code>allow_reuse_address = False</code> on every platform) is what the caller-owns-ports probe bind and the SSE-rewrite spine bind through, so a bind over an in-use port refuses loudly instead of silently double-binding (two reuse-flagged listeners bind successfully on Windows).</td></tr>
+    <td>The mock-listener bind path (added 2026-11-13; shared predicate + <code>server_cls</code> added 2026-12-31, plan 2026-12-31-test-bind-hazard-hardening). <code>_MockHTTPServer</code> is a <code>ThreadingHTTPServer</code> with POSIX-only <code>allow_reuse_address</code> (mirroring the proxy's own <code>_ProxyHTTPServer</code>; http.server's default permits a second listener on an occupied port on Windows, which would defeat the fallback). <code>_bind_mock_server</code> binds preferred-port-first and falls back to an ephemeral port when the refusal matches the shared predicate <code>_bind_collision(exc)</code> (<code>errno.EADDRINUSE</code> or <code>winerror</code> 10048) — removing the intermittent <code>[Errno 98]</code> setup crashes — and every fixture that embeds the port in a config/keys URL must read back <code>server.server_address[1]</code> and use that. <code>server_cls</code> swaps the bound class: the harness's <code>_NoReuseHTTPServer</code> (<code>allow_reuse_address = False</code> on every platform) is what the caller-owns-ports probe bind, the SSE-rewrite spine, and the counted-failure flaky-stub factory (<code>_start_counting_flaky_upstream</code>, plan 2026-12-31-flaky-upstream-stub-dedup) bind through, so a bind over an in-use port refuses loudly instead of silently double-binding (two reuse-flagged listeners bind successfully on Windows).</td></tr>
 <tr><td><code>_spawn_proxy_with_bind_retry(port, **kwargs)</code></td>
     <td>Spawn the proxy with a one-shot bind-collision retry (added 2026-11-13). The TCP-connect readiness fallback succeeds against a <em>foreign</em> listener holding the port, so the wrapper trusts only the child's own READY marker (plumbed via the optional <code>_readiness_detail</code> dict on <code>_start_proxy_server_directly</code>); a connect-only success is confirmed by the child surviving <code>_BIND_RACE_GRACE_SECONDS</code>. A child that died naming the busy port — the server's own <code>[proxy] Port N is already in use.</code> guard message, or the raw <code>OSError</code> forms (<code>Address already in use</code>, <code>Errno 98</code>, <code>10048</code>) from the narrow probe-to-bind window — is retried once on a fresh port. Returns <code>(port, proc, probe_ok)</code>; the returned port replaces the caller's copy. Direct test-file callers of <code>_start_proxy_server_directly</code> keep today's behavior.</td></tr>
 <tr><td><code>_start_proxy_server_directly(...)</code> → <code>_wait_for_readiness(proc, port, ready_event, window_s)</code></td>
