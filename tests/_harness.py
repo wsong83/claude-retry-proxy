@@ -933,10 +933,10 @@ def _setup_tier_routing_test(tiers_config, vendors, default_passphrase="test-pas
         caller_owns_ports: True when the caller pre-binds its own listener
             on each vendor URL's port (the SSE-rewrite family); that
             listener IS the upstream, so this helper's own bind is skipped
-            on EADDRINUSE instead of rebound. False (default): this
-            helper's bind is the vendor's only upstream — bind
-            preferred-first with an ephemeral fallback and repoint the
-            vendor URL at the port actually owned.
+            on bind collision (EADDRINUSE / winerror 10048) instead of
+            rebound. False (default): this helper's bind is the vendor's
+            only upstream — bind preferred-first with an ephemeral
+            fallback and repoint the vendor URL at the port actually owned.
 
     Returns:
         (temp_dir, proxy_port, proxy_proc, mock_servers, cleanup_fn)
@@ -963,12 +963,16 @@ def _setup_tier_routing_test(tiers_config, vendors, default_passphrase="test-pas
         if caller_owns_ports:
             # The pre-binding family: the caller's own listener on this
             # port IS the upstream; this helper's bind is the redundant
-            # one, so on EADDRINUSE skip it and leave `server` None so
-            # teardown skips it.
+            # one, so on bind collision (EADDRINUSE / winerror 10048) skip
+            # it and leave `server` None so teardown skips it. The no-reuse
+            # class makes the collision fail loudly on every platform — a
+            # reuse-flagged binder over a reuse-flagged holder binds
+            # successfully on Windows, sharing the port with the caller's
+            # listener and serving from the wrong handler.
             try:
-                server = http.server.ThreadingHTTPServer(("127.0.0.1", port), MockHandler)
+                server = _NoReuseHTTPServer(("127.0.0.1", port), MockHandler)
             except OSError as e:
-                if e.errno != errno.EADDRINUSE:
+                if not _bind_collision(e):
                     raise
                 server = None
         else:
@@ -1064,6 +1068,17 @@ def _setup_tier_routing_test(tiers_config, vendors, default_passphrase="test-pas
     return temp_dir, proxy_port, proc, mock_servers, cleanup
 
 
+def _default_three_tier_tiers():
+    """The default three-tier tiers mapping (provider "p"), a fresh dict per
+    call — never a shared mutable constant, so callers cannot alias each
+    other's fixture."""
+    return {
+        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
+        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
+        "opus": {"provider": "p", "model": "claude-opus-5"},
+    }
+
+
 def _setup_default_three_tier_test():
     """The standard one-provider three-tier fixture (provider "p", key "k").
 
@@ -1072,26 +1087,39 @@ def _setup_default_three_tier_test():
     proc-is-None guard: fail-and-return is the test-local idiom.
     """
     upstream_port = find_free_port()
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
+    tiers = _default_three_tier_tiers()
     vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
     return _setup_tier_routing_test(tiers, vendors)
 
 
 def _setup_sse_rewrite_case(handler_class):
-    """The SSE-rewrite test spine, moved byte-verbatim from the five tests in
-    tests/test_model_rewrite.py (plan 2026-12-30-model-rewrite-sse-dedup).
+    """The SSE-rewrite test spine, moved verbatim from the five tests in
+    tests/test_model_rewrite.py (plan 2026-12-30-model-rewrite-sse-dedup),
+    delegated to _bind_mock_server (plan 2026-12-31-test-bind-hazard-hardening).
 
-    Binds the caller's mock-upstream handler class on a free port, starts its
+    Binds the caller's mock-upstream handler class through _bind_mock_server
+    with the explicit no-reuse server class (_NoReuseHTTPServer: a bind over
+    an in-use port must fail loudly on every platform), starts its
     serve_forever thread, then runs the default three-tier setup with
-    caller_owns_ports=True. Two declared shapings relative to the moved
-    lines: the ThreadingHTTPServer construction line takes the handler class
-    as the `handler_class` parameter, and the return tuple is reshaped.
+    caller_owns_ports=True. Declared shapings relative to the moved lines:
+    the bind takes the handler class as the `handler_class` parameter; the
+    bind is delegated to _bind_mock_server with the explicit
+    _NoReuseHTTPServer class and its ephemeral fallback; the vendors URL is
+    built from `actual_port` (the bound server's `server_address[1]`)
+    rather than `upstream_port`; the tiers come from
+    `_default_three_tier_tiers()`; and the return tuple is reshaped.
     `temp_dir`, `mock_servers` and `upstream_port` are dropped from the
     return — no call site uses them.
+
+    The delegated bind is preferred-first with an ephemeral fallback: the
+    preferred port comes from find_free_port() and is unowned until the
+    bind, so a competitor claiming it in the TOCTOU window makes the bind
+    collide and the fallback land ephemeral. The vendors URL is built from
+    the port the server actually owns (`mock_server.server_address[1]`) —
+    what keeps forwarded request traffic, including its auth-key header,
+    on the listener this test owns. Only collision-shaped refusals
+    (EADDRINUSE / winerror 10048) are recovered; a non-collision OSError
+    still propagates.
 
     Returns (mock_server, proxy_port, proc, cleanup).
 
@@ -1101,16 +1129,14 @@ def _setup_sse_rewrite_case(handler_class):
     `if proc is None: mock_server.shutdown(); fail(...); return` guard.
     """
     upstream_port = find_free_port()
-    mock_server = http.server.ThreadingHTTPServer(("127.0.0.1", upstream_port), handler_class)
+    mock_server = _bind_mock_server(
+        handler_class, upstream_port, server_cls=_NoReuseHTTPServer)
+    actual_port = mock_server.server_address[1]
     mock_thread = threading.Thread(target=mock_server.serve_forever, daemon=True)
     mock_thread.start()
     time.sleep(0.2)
-    tiers = {
-        "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
-        "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
-        "opus": {"provider": "p", "model": "claude-opus-5"},
-    }
-    vendors = {"p": {"url": f"http://127.0.0.1:{upstream_port}", "key": "k"}}
+    tiers = _default_three_tier_tiers()
+    vendors = {"p": {"url": f"http://127.0.0.1:{actual_port}", "key": "k"}}
     temp_dir, proxy_port, proc, mock_servers, cleanup = _setup_tier_routing_test(
         tiers, vendors, caller_owns_ports=True)
     return mock_server, proxy_port, proc, cleanup
@@ -1152,9 +1178,32 @@ class _MockHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = (sys.platform != "win32")
 
 
-def _bind_mock_server(handler_cls, preferred_port):
-    """Bind a _MockHTTPServer on preferred_port, falling back to an
-    ephemeral port on EADDRINUSE.
+class _NoReuseHTTPServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer with SO_REUSEADDR off on every platform: a bind
+    over any in-use port must fail loudly, never hijack — the
+    caller_owns_ports probe bind must never take traffic from the caller's
+    own listener (and on Windows a reuse-flagged binder over a reuse-flagged
+    holder binds successfully, sharing one port between two listeners)."""
+    allow_reuse_address = False
+
+
+def _bind_collision(exc):
+    """True when *exc* is a bind-collision OSError: errno EADDRINUSE, or
+    Windows winerror 10048 (WSAEADDRINUSE).
+
+    On Windows errno.EADDRINUSE == 10048 and a real refusal arrives with
+    both errno and winerror 10048 (measured), so the errno arm already
+    matches it; the winerror arm is defense-in-depth for any error whose
+    errno is not populated.
+    """
+    return (exc.errno == errno.EADDRINUSE
+            or getattr(exc, "winerror", None) == 10048)
+
+
+def _bind_mock_server(handler_cls, preferred_port, server_cls=_MockHTTPServer):
+    """Bind a server on preferred_port, falling back to an ephemeral port on
+    a bind collision (EADDRINUSE / winerror 10048, matched by
+    _bind_collision).
 
     find_free_port() hands out a port nobody owns between its probe's
     close and the caller's real bind (the TOCTOU behind the intermittent
@@ -1163,17 +1212,24 @@ def _bind_mock_server(handler_cls, preferred_port):
     crash; callers that embed the port in a config/keys URL must use the
     port the server actually owns — server.server_address[1] — not the
     number they asked for.
+
+    server_cls defaults to _MockHTTPServer; the caller_owns_ports spine
+    passes _NoReuseHTTPServer so its bind over an in-use port fails loudly
+    on every platform (the POSIX-flipped _MockHTTPServer would double-bind
+    on BSD-lineage systems).
     """
     try:
-        server = _MockHTTPServer(("127.0.0.1", preferred_port), handler_cls)
+        server = server_cls(("127.0.0.1", preferred_port), handler_cls)
     except OSError as e:
-        # On Windows a bind collision surfaces as winerror 10048
-        # (WSAEADDRINUSE), which CPython does not map to EADDRINUSE —
-        # match it explicitly so the fallback works there too (review R1).
-        if (e.errno != errno.EADDRINUSE
-                and getattr(e, "winerror", None) != 10048):
+        # Measured on Windows: a bind collision arrives as errno 10048
+        # (== errno.EADDRINUSE) with winerror 10048; _bind_collision
+        # matches both arms. The real hazard is the SO_REUSEADDR
+        # double-bind — a reuse-flagged binder over a reuse-flagged holder
+        # binds successfully — so the loud-failure paths bind a no-reuse
+        # class.
+        if not _bind_collision(e):
             raise
-        server = _MockHTTPServer(("127.0.0.1", 0), handler_cls)
+        server = server_cls(("127.0.0.1", 0), handler_cls)
     return server
 
 

@@ -258,7 +258,11 @@ not carried — recount on demand with the command above, or read the aggregator
         preferred-first/ephemeral fallback with the vendor URL following the bound port
         (proven end to end against a foreign listener), the proxy-port bind-collision retry
         (marker-vs-connect discrimination plus a liveness grace), and failure-artifact
-        preservation on the harness's failure flag</td></tr>
+        preservation on the harness's failure flag; the 2026-12-31 bind-hazard additions
+        (plan 2026-12-31-test-bind-hazard-hardening): the shared collision predicate's arms,
+        the portable <code>_NoReuseHTTPServer</code> class-contract pin, the plain-socket
+        fallback mechanic, and the AST wiring-pin over the harness's no-reuse bind wiring
+        (branch-scoped, with a git-based pre-round teeth proof)</td></tr>
 <tr><td><code>test_lifecycle.py</code></td>
     <td>The lifecycle entry-surface pins (added 2026-11-24, plan
         2026-11-24-extract-server-lifecycle): <code>lifecycle.run_server</code>'s required
@@ -1160,6 +1164,26 @@ busy-port message, and one retry on a fresh port comes up ready with a live chil
 <code>cleanup()</code> keeps the temp dir, the trace file, and the <code>proxy-stderr.log</code>
 dump, and prints their paths. (The removal branch is pinned at suite level — the no-residue
 property of a passing run.)</li>
+<li><code>test_bind_collision_predicate_arms</code>: the shared collision predicate —
+a two-arg <code>EADDRINUSE</code> refusal matches, an <code>EACCES</code> refusal carrying
+attribute <code>winerror</code> 10048 matches via the winerror arm independently of the
+errno arm, and a non-collision errno (<code>EBADF</code>) does not.</li>
+<li><code>test_no_reuse_httpserver_contract</code>: the portable class-contract pin —
+<code>_NoReuseHTTPServer.allow_reuse_address</code> is <code>False</code> on every platform,
+the no-hijack policy behind the caller-owns-ports probe bind and the SSE-rewrite spine's
+delegated bind.</li>
+<li><code>test_bind_mock_server_fallback_plain_socket_occupier</code>: a plain socket
+(no <code>SO_REUSEADDR</code>) holding the preferred port — the fallback lands ephemeral
+and teardown is <code>server_close()</code> only (<code>shutdown()</code> on a server whose
+<code>serve_forever</code> never started deadlocks).</li>
+<li><code>test_no_reuse_bind_wiring_pinned</code>: the AST wiring-pin over
+<code>tests/_harness.py</code> — the SSE-rewrite spine passes
+<code>server_cls=_NoReuseHTTPServer</code> to <code>_bind_mock_server</code>, the
+caller-owns-ports branch's <code>if</code> body constructs the no-reuse class and checks
+<code>_bind_collision</code> (branch-scoped), and <code>_bind_mock_server</code> constructs
+<code>server_cls(...)</code> at both bind sites; a git-based teeth proof parses the
+pre-round harness (<code>b55d058</code>) and asserts it FAILs the pin while the worktree
+PASSes.</li>
 </ul>
 
 <h3 id="cat-15">Category 15 — Response-Header and Operator-Output Contracts (added 2026-11-13)</h3>
@@ -1275,8 +1299,8 @@ hand-rolling setup. The ones you are most likely to need:</p>
 <tr><td><code>stop_proxy()</code></td><td>Stop it and clean up</td></tr>
 <tr><td><code>proxy_status()</code></td><td>Read the recorded state</td></tr>
 <tr><td><code>find_free_port()</code></td><td>Pick an unused port — always prefer this over a hard-coded one. The returned port is <strong>unowned until something binds it</strong>: the probe binds <code>:0</code>, reads the port, and closes, so between that close and the caller's real bind a neighbour can take it. Mocks never bind a probed port directly — they go through <code>_bind_mock_server</code>, and any URL carrying the port is built <em>after</em> the bind from <code>server.server_address[1]</code> (added 2026-11-13, plan 2026-11-12-test-harness-port-hardening).</td></tr>
-<tr><td><code>_MockHTTPServer</code> + <code>_bind_mock_server(handler_cls, preferred_port)</code></td>
-    <td>The mock-listener bind path (added 2026-11-13). <code>_MockHTTPServer</code> is a <code>ThreadingHTTPServer</code> with POSIX-only <code>allow_reuse_address</code> (mirroring the proxy's own <code>_ProxyHTTPServer</code>; http.server's default permits a second listener on an occupied port on Windows, which would defeat the fallback). <code>_bind_mock_server</code> binds preferred-port-first and falls back to an ephemeral port on <code>EADDRINUSE</code> — removing the intermittent <code>[Errno 98]</code> setup crashes — and every fixture that embeds the port in a config/keys URL must read back <code>server.server_address[1]</code> and use that.</td></tr>
+<tr><td><code>_MockHTTPServer</code> + <code>_bind_mock_server(handler_cls, preferred_port, server_cls=_MockHTTPServer)</code></td>
+    <td>The mock-listener bind path (added 2026-11-13; shared predicate + <code>server_cls</code> added 2026-12-31, plan 2026-12-31-test-bind-hazard-hardening). <code>_MockHTTPServer</code> is a <code>ThreadingHTTPServer</code> with POSIX-only <code>allow_reuse_address</code> (mirroring the proxy's own <code>_ProxyHTTPServer</code>; http.server's default permits a second listener on an occupied port on Windows, which would defeat the fallback). <code>_bind_mock_server</code> binds preferred-port-first and falls back to an ephemeral port when the refusal matches the shared predicate <code>_bind_collision(exc)</code> (<code>errno.EADDRINUSE</code> or <code>winerror</code> 10048) — removing the intermittent <code>[Errno 98]</code> setup crashes — and every fixture that embeds the port in a config/keys URL must read back <code>server.server_address[1]</code> and use that. <code>server_cls</code> swaps the bound class: the harness's <code>_NoReuseHTTPServer</code> (<code>allow_reuse_address = False</code> on every platform) is what the caller-owns-ports probe bind and the SSE-rewrite spine bind through, so a bind over an in-use port refuses loudly instead of silently double-binding (two reuse-flagged listeners bind successfully on Windows).</td></tr>
 <tr><td><code>_spawn_proxy_with_bind_retry(port, **kwargs)</code></td>
     <td>Spawn the proxy with a one-shot bind-collision retry (added 2026-11-13). The TCP-connect readiness fallback succeeds against a <em>foreign</em> listener holding the port, so the wrapper trusts only the child's own READY marker (plumbed via the optional <code>_readiness_detail</code> dict on <code>_start_proxy_server_directly</code>); a connect-only success is confirmed by the child surviving <code>_BIND_RACE_GRACE_SECONDS</code>. A child that died naming the busy port — the server's own <code>[proxy] Port N is already in use.</code> guard message, or the raw <code>OSError</code> forms (<code>Address already in use</code>, <code>Errno 98</code>, <code>10048</code>) from the narrow probe-to-bind window — is retried once on a fresh port. Returns <code>(port, proc, probe_ok)</code>; the returned port replaces the caller's copy. Direct test-file callers of <code>_start_proxy_server_directly</code> keep today's behavior.</td></tr>
 <tr><td><code>_start_proxy_server_directly(...)</code> → <code>_wait_for_readiness(proc, port, ready_event, window_s)</code></td>
