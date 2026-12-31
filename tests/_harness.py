@@ -915,6 +915,54 @@ def _admin_post(proxy_port, path, body, origin=None, timeout=10):
 # New tests for plan 2026-08-23-cc-switch-mode (Multi-Provider Tier Routing)
 # ===========================================================================
 
+
+def _make_spawn_cleanup(proc, mock_servers, temp_dir, trace_file):
+    """Build the shared spawn-teardown cleanup closure for the three spawn
+    helpers (_setup_tier_routing_test, _start_admin_proxy, _start_mode_proxy).
+
+    Consolidates the formerly inline teardown closures (plan
+    2026-12-31-harness-cleanup-dedup) into one place. The mock-server loop
+    uses the guarded form (`if ms["server"] is not None:`): a no-op where
+    servers are always set, strictly safer at the caller_owns_ports path.
+    The failure branch stays INSIDE the returned closure — the exception
+    probe it reads is thread-global state evaluated at call time, so
+    hoisting the branch into the factory body would change semantics.
+    """
+    def cleanup():
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        for ms in mock_servers.values():
+            if ms["server"] is not None:
+                ms["server"].shutdown()
+                ms["server"].server_close()
+        if _TEST_FAILED or sys.exc_info()[0] is not None:
+            # The failure's evidence (trace, child stderr, artifacts) is
+            # the only record of what the proxy actually did — keep it for
+            # triage. sys.exc_info covers crash-shaped failures: an
+            # uncaught exception unwinds through this finally BEFORE
+            # run_cli records anything, so the flag alone would miss
+            # exactly the hardest failures to diagnose.
+            stderr_path = os.path.join(temp_dir, "proxy-stderr.log")
+            try:
+                with open(stderr_path, "w", encoding="utf-8") as f:
+                    f.write(_read_child_stderr(proc) or "")
+            except Exception:
+                pass
+            print("  NOTE: test failed — artifacts preserved at {} (trace: {}; stderr: {})".format(
+                temp_dir, trace_file, stderr_path))
+        else:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        # Shared removal for the per-run state file — see
+        # _remove_test_state_file for why rmtree and the child's own cleanup
+        # cannot be relied on here.
+        _remove_test_state_file()
+
+    return cleanup
+
+
 # ---------------------------------------------------------------------------
 # Helper: standard test setup with mock upstreams and config
 # ---------------------------------------------------------------------------
@@ -1033,37 +1081,7 @@ def _setup_tier_routing_test(tiers_config, vendors, default_passphrase="test-pas
             temp_dir, trace_file, stderr_path))
         return None, None, None, None, None
 
-    def cleanup():
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        for ms in mock_servers.values():
-            if ms["server"] is not None:
-                ms["server"].shutdown()
-                ms["server"].server_close()
-        if _TEST_FAILED or sys.exc_info()[0] is not None:
-            # The failure's evidence (trace, child stderr, artifacts) is
-            # the only record of what the proxy actually did — keep it for
-            # triage. sys.exc_info covers crash-shaped failures: an
-            # uncaught exception unwinds through this finally BEFORE
-            # run_cli records anything, so the flag alone would miss
-            # exactly the hardest failures to diagnose.
-            stderr_path = os.path.join(temp_dir, "proxy-stderr.log")
-            try:
-                with open(stderr_path, "w", encoding="utf-8") as f:
-                    f.write(_read_child_stderr(proc) or "")
-            except Exception:
-                pass
-            print("  NOTE: test failed — artifacts preserved at {} (trace: {}; stderr: {})".format(
-                temp_dir, trace_file, stderr_path))
-        else:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        # Shared removal for the per-run state file — see
-        # _remove_test_state_file for why rmtree and the child's own cleanup
-        # cannot be relied on here.
-        _remove_test_state_file()
+    cleanup = _make_spawn_cleanup(proc, mock_servers, temp_dir, trace_file)
 
     return temp_dir, proxy_port, proc, mock_servers, cleanup
 
@@ -1400,36 +1418,7 @@ def _start_admin_proxy(tiers, vendors, models=None, extra_env=None,
             temp_dir, trace_file, stderr_path))
         return None, None, None, None, None
 
-    def cleanup():
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        for ms in mock_servers.values():
-            ms["server"].shutdown()
-            ms["server"].server_close()
-        if _TEST_FAILED or sys.exc_info()[0] is not None:
-            # The failure's evidence (trace, child stderr, artifacts) is
-            # the only record of what the proxy actually did — keep it for
-            # triage. sys.exc_info covers crash-shaped failures: an
-            # uncaught exception unwinds through this finally BEFORE
-            # run_cli records anything, so the flag alone would miss
-            # exactly the hardest failures to diagnose.
-            stderr_path = os.path.join(temp_dir, "proxy-stderr.log")
-            try:
-                with open(stderr_path, "w", encoding="utf-8") as f:
-                    f.write(_read_child_stderr(proc) or "")
-            except Exception:
-                pass
-            print("  NOTE: test failed — artifacts preserved at {} (trace: {}; stderr: {})".format(
-                temp_dir, trace_file, stderr_path))
-        else:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        # Shared removal for the per-run state file — see
-        # _remove_test_state_file for why rmtree and the child's own cleanup
-        # cannot be relied on here.
-        _remove_test_state_file()
+    cleanup = _make_spawn_cleanup(proc, mock_servers, temp_dir, trace_file)
 
     return proxy_port, proc, mock_servers, temp_dir, cleanup
 
@@ -1631,36 +1620,7 @@ def _start_mode_proxy(tiers, vendors, responders=None, extra_env=None,
             temp_dir, trace_file, stderr_path))
         return None, None, None, None, None, None
 
-    def cleanup():
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        for ms in mock_servers.values():
-            ms["server"].shutdown()
-            ms["server"].server_close()
-        if _TEST_FAILED or sys.exc_info()[0] is not None:
-            # The failure's evidence (trace, child stderr, artifacts) is
-            # the only record of what the proxy actually did — keep it for
-            # triage. sys.exc_info covers crash-shaped failures: an
-            # uncaught exception unwinds through this finally BEFORE
-            # run_cli records anything, so the flag alone would miss
-            # exactly the hardest failures to diagnose.
-            stderr_path = os.path.join(temp_dir, "proxy-stderr.log")
-            try:
-                with open(stderr_path, "w", encoding="utf-8") as f:
-                    f.write(_read_child_stderr(proc) or "")
-            except Exception:
-                pass
-            print("  NOTE: test failed — artifacts preserved at {} (trace: {}; stderr: {})".format(
-                temp_dir, trace_file, stderr_path))
-        else:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        # Shared removal for the per-run state file — see
-        # _remove_test_state_file for why rmtree and the child's own cleanup
-        # cannot be relied on here.
-        _remove_test_state_file()
+    cleanup = _make_spawn_cleanup(proc, mock_servers, temp_dir, trace_file)
 
     return temp_dir, proxy_port, proc, mock_servers, trace_file, cleanup
 

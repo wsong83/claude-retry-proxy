@@ -10,7 +10,7 @@
 
 <h1>Test Catalog<span class="sub">Suite layout, harness isolation, and testing patterns</span></h1>
 
-<p><strong>Last updated:</strong> 2026-12-30</p>
+<p><strong>Last updated:</strong> 2026-12-31</p>
 
 <p>The suite is a set of per-area modules merged by a single aggregator. It runs against
 <em>real</em> proxy processes and <em>real</em> mock upstream servers over loopback sockets —
@@ -262,7 +262,12 @@ not carried — recount on demand with the command above, or read the aggregator
         (plan 2026-12-31-test-bind-hazard-hardening): the shared collision predicate's arms,
         the portable <code>_NoReuseHTTPServer</code> class-contract pin, the plain-socket
         fallback mechanic, and the AST wiring-pin over the harness's no-reuse bind wiring
-        (branch-scoped, with a git-based pre-round teeth proof)</td></tr>
+        (branch-scoped, with a git-based pre-round teeth proof); the 2026-12-31 spawn-cleanup
+        addition (plan 2026-12-31-harness-cleanup-dedup): the AST wiring-pin over the three
+        spawn helpers' <code>_make_spawn_cleanup</code> factory delegation — ordered
+        arguments, no nested <code>def cleanup</code>, the closure-scoped failure branch,
+        and the one-copy policy-comment anchors (same git-based teeth structure, its own
+        pre-round constant)</td></tr>
 <tr><td><code>test_lifecycle.py</code></td>
     <td>The lifecycle entry-surface pins (added 2026-11-24, plan
         2026-11-24-extract-server-lifecycle): <code>lifecycle.run_server</code>'s required
@@ -301,7 +306,10 @@ not carried — recount on demand with the command above, or read the aggregator
         teeth, satisfiability, classification and fault branches, plus the live-corpus hook.
         See <a href="#pattern-spawn-isolation">Spawn isolation for verification scripts</a>.</td></tr>
 <tr><td><code>_harness.py</code></td>
-    <td><strong>Not a test module.</strong> Shared helpers, isolation setup, proxy lifecycle.</td></tr>
+    <td><strong>Not a test module.</strong> Shared helpers, isolation setup, proxy lifecycle;
+        the three spawn helpers' teardown closures are consolidated into the shared
+        <code>_make_spawn_cleanup</code> factory (2026-12-31, plan
+        2026-12-31-harness-cleanup-dedup).</td></tr>
 <tr><td><code>test_claude_proxy.py</code></td>
     <td><strong>Not a test module.</strong> The aggregator and CLI entry point.</td></tr>
 </table>
@@ -1184,6 +1192,17 @@ caller-owns-ports branch's <code>if</code> body constructs the no-reuse class an
 <code>server_cls(...)</code> at both bind sites; a git-based teeth proof parses the
 pre-round harness (<code>b55d058</code>) and asserts it FAILs the pin while the worktree
 PASSes.</li>
+<li><code>test_spawn_cleanup_wiring_pinned</code> (added 2026-12-31): the AST wiring-pin
+over the spawn-teardown consolidation — exactly one <code>_make_spawn_cleanup</code>
+definition, the failure-evidence branch (<code>_TEST_FAILED or
+sys.exc_info()[0] is not None</code>) inside the returned closure (not hoisted to factory
+level — the exception probe is thread-global state read at call time), the three spawn
+helpers delegating <code>cleanup = _make_spawn_cleanup(proc, mock_servers, temp_dir,
+trace_file)</code> in the factory's parameter order with no nested <code>def
+cleanup</code> left, byte-verbatim helper return tuples, and the one-copy anchors (both
+policy comments and the executable condition exactly once); a git-based teeth proof
+parses the pre-round harness (<code>d44564c</code>) and asserts it FAILs the pin while
+the worktree PASSes.</li>
 </ul>
 
 <h3 id="cat-15">Category 15 — Response-Header and Operator-Output Contracts (added 2026-11-13)</h3>
@@ -1491,6 +1510,6 @@ counted.</p>
       that the full suite passes with a live proxy running.</li>
 </ol>
 
-<footer>Last updated: 2026-12-30</footer>
+<footer>Last updated: 2026-12-31</footer>
 </body>
 </html>
