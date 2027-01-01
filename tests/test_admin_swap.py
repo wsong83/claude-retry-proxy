@@ -3,6 +3,7 @@
 Part of the claude-retry-proxy suite; runnable standalone.
 """
 from _harness import (
+    _admin_claim,
     _admin_get,
     _admin_post,
     _send_proxy_request,
@@ -165,13 +166,15 @@ def test_switch_succeeds_during_long_live_stream():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         client = _stream_request_in_thread(proxy_port, out)
         if not first_chunk.wait(5):
             fail("upstream never streamed its first chunk")
             return
         status, data = _admin_post(
-            proxy_port, "/admin/api/switch", _switch_body("p2"), timeout=30)
+            proxy_port, "/admin/api/switch", _switch_body("p2"), timeout=30,
+            session_token=token)
         client.join(20)
         if status != 200:
             fail("switch during a live stream returned {}: {}".format(status, data))
@@ -262,6 +265,7 @@ def test_switch_evicts_silent_stream():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         client = _stream_request_in_thread(proxy_port, out)
         if not _wait_upstream_request(mock_servers, "p1"):
@@ -271,7 +275,8 @@ def test_switch_evicts_silent_stream():
         sw = threading.Thread(
             target=lambda: switch_out.update(
                 zip(("status", "data"), _admin_post(
-                    proxy_port, "/admin/api/switch", _switch_body("p2"), timeout=40))),
+                    proxy_port, "/admin/api/switch", _switch_body("p2"),
+                    timeout=40, session_token=token))),
             daemon=True)
         sw.start()
         if _wait_admin_swapping(proxy_port) is None:
@@ -390,6 +395,7 @@ def test_switch_silent_before_press_is_late_exit():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         live_out = {}
         live = _stream_request_in_thread(proxy_port, live_out, body={
             "model": "sonnet", "stream": True,
@@ -410,7 +416,8 @@ def test_switch_silent_before_press_is_late_exit():
         time.sleep(0.4)  # let the proxy forward the chunks and block in read
         t0 = time.time()
         status, data = _admin_post(
-            proxy_port, "/admin/api/switch", _switch_body("p2"), timeout=30)
+            proxy_port, "/admin/api/switch", _switch_body("p2"), timeout=30,
+            session_token=token)
         elapsed = time.time() - t0
         if status != 200:
             fail("switch of a late-exit straggler returned {}: {}".format(status, data))
@@ -493,6 +500,7 @@ def test_switch_abandons_retry_chain():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         client = _stream_request_in_thread(proxy_port, out, body={
             "model": "sonnet", "messages": [{"role": "user", "content": "hi"}]})
@@ -501,7 +509,8 @@ def test_switch_abandons_retry_chain():
             return
         time.sleep(0.4)  # the chain is now inside _interruptible_sleep
         t0 = time.time()
-        status, data = _admin_post(proxy_port, "/admin/api/switch", _switch_body("p2"))
+        status, data = _admin_post(proxy_port, "/admin/api/switch", _switch_body("p2"),
+                                   session_token=token)
         switch_elapsed = time.time() - t0
         client.join(15)
         if status != 200:
@@ -573,6 +582,7 @@ def test_switch_straggler_pre_first_byte_fails_retryably():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         client = _stream_request_in_thread(proxy_port, out, body={
             "model": "sonnet", "messages": [{"role": "user", "content": "hi"}]})
@@ -580,7 +590,8 @@ def test_switch_straggler_pre_first_byte_fails_retryably():
             fail("upstream never received the request")
             return
         time.sleep(0.3)  # the request is blocked in getresponse()
-        status, data = _admin_post(proxy_port, "/admin/api/switch", _switch_body("p2"))
+        status, data = _admin_post(proxy_port, "/admin/api/switch", _switch_body("p2"),
+                                   session_token=token)
         if status != 200:
             fail("switch returned {}: {}".format(status, data))
             return
@@ -618,7 +629,14 @@ def test_swap_status_endpoint():
     swapping True, inflight >= 1, numeric waited_s/silence_s and the configured
     budget_s; when idle it reports swapping False with both nullable fields
     null (asserted as null, not a TypeError-shaped 500 — the per-field guard
-    is what buys that).
+    is what buys that). The payload is exactly SIX scalars — the sixth,
+    `generation`, is the admin-session claims counter.
+
+    Generation is independent of the drain epoch in both directions: a claim
+    bumps the generation and NEVER the epoch (a session claim arriving while a
+    live stream is in flight must not evict it — an epoch bump would end that
+    stream retryably), and a switch bumps the drain epoch and NOT the
+    generation (generation reads unchanged across a completed switch).
 
     Clock discrimination: the fixture keeps a sub-budget upstream cadence alive
     for LONGER than the drain's quiet window (budget + _SWAP_QUIET_GRACE) and
@@ -633,6 +651,8 @@ def test_swap_status_endpoint():
     quiet_window = budget + 2      # budget + _SWAP_QUIET_GRACE
     first_chunk = threading.Event()
     stop_streaming = threading.Event()
+    six_keys = {"swapping", "waited_s", "inflight", "silence_s",
+                "budget_s", "generation"}
 
     def streamer(handler, info):
         handler.send_response(200)
@@ -658,22 +678,64 @@ def test_swap_status_endpoint():
         fail("Failed to set up test")
         return
     try:
+        status, initial = _admin_get_json(proxy_port, "/admin/api/swap-status")
+        if status != 200 or not isinstance(initial, dict) or set(initial) != six_keys:
+            fail("idle swap-status must be a 200 object carrying exactly the six "
+                 "scalars {}, got {} {!r}".format(
+                     sorted(six_keys), status, initial))
+            return
+        if initial.get("generation") != 0:
+            fail("a fresh proxy (no claim yet) must report generation 0, got "
+                 "{!r}".format(initial.get("generation")))
+            return
+        pass_("idle swap-status: exactly six scalars, generation 0 before any claim")
+
         out = {}
         client = _stream_request_in_thread(proxy_port, out)
         if not first_chunk.wait(5):
             fail("upstream never streamed")
             return
+        # Claim the page session while the live stream is in flight. A claim
+        # bumps the generation and never the drain epoch: an epoch bump here
+        # would end the stream retryably, which the completion assertion below
+        # would catch.
+        _, token, claim_gen = _admin_claim(proxy_port)
+        if claim_gen != 1:
+            fail("the first claim on a fresh proxy must report generation 1, "
+                 "got {!r}".format(claim_gen))
+            return
+        pass_("first claim reported generation 1")
+        status, claimed = _admin_get_json(proxy_port, "/admin/api/swap-status")
+        if status != 200 or not isinstance(claimed, dict) or set(claimed) != six_keys:
+            fail("swap-status payload after a claim must stay the six-scalar "
+                 "object, got {} {!r}".format(status, claimed))
+            return
+        if claimed.get("generation") != 1:
+            fail("a claim must bump generation to 1 on swap-status, got "
+                 "{!r}".format(claimed.get("generation")))
+            return
+        pass_("swap-status reports generation 1 after the claim")
+
         switch_out = {}
         sw = threading.Thread(
             target=lambda: switch_out.update(
                 zip(("status", "data"), _admin_post(
                     proxy_port, "/admin/api/switch", _switch_body("p2"),
-                    timeout=30))),
+                    timeout=30, session_token=token))),
             daemon=True)
         sw.start()
         during = _wait_admin_swapping(proxy_port)
         if during is None:
             fail("swap never became visible on /admin/api/swap-status")
+            return
+        if set(during) != six_keys:
+            fail("during-drain swap-status payload must carry exactly the six "
+                 "scalars {}, got {!r}".format(sorted(six_keys), sorted(during)))
+            return
+        if during.get("generation") != 1:
+            fail("a switch bumps the drain epoch, NOT the session generation — "
+                 "generation must still read 1 during the switch's drain, got "
+                 "{!r}".format(during.get("generation")))
             return
         if during.get("inflight", 0) < 1:
             fail("during a held drain inflight must be >= 1, got {!r}".format(during.get("inflight")))
@@ -726,9 +788,15 @@ def test_swap_status_endpoint():
         if b"config_swap_restart" in raw:
             fail("a waited-out live stream must never be evicted")
             return
+        pass_("the claim's generation bump did not touch the drain epoch: the "
+              "in-flight stream completed with message_stop")
         status, idle = _admin_get_json(proxy_port, "/admin/api/swap-status")
         if status != 200:
             fail("idle swap-status returned {} (a per-field guard failure 500s it)".format(status))
+            return
+        if set(idle) != six_keys:
+            fail("idle swap-status payload must carry exactly the six scalars "
+                 "{}, got {!r}".format(sorted(six_keys), sorted(idle)))
             return
         if idle.get("swapping") is not False:
             fail("idle swapping must be False, got {!r}".format(idle.get("swapping")))
@@ -737,8 +805,27 @@ def test_swap_status_endpoint():
             fail("idle nullable fields must be null, got waited_s={!r} silence_s={!r}".format(
                 idle.get("waited_s"), idle.get("silence_s")))
             return
-        pass_("swap-status reports live drain detail, null idle fields, and a "
-              "waited-out live stream")
+        if idle.get("generation") != 1:
+            fail("a completed switch must leave the session generation alone — "
+                 "generation must still read 1, got {!r}".format(
+                     idle.get("generation")))
+            return
+        # A second claim bumps the generation again and creates no drain state.
+        _, token2, claim_gen2 = _admin_claim(proxy_port)
+        if token2 == token or claim_gen2 != 2:
+            fail("a second claim must capture a new token and generation 2, got "
+                 "token-changed={} generation={!r}".format(
+                     token2 != token, claim_gen2))
+            return
+        status, after_claim = _admin_get_json(proxy_port, "/admin/api/swap-status")
+        if (status != 200 or set(after_claim) != six_keys
+                or after_claim.get("generation") != 2
+                or after_claim.get("swapping") is not False):
+            fail("a claim alone must bump generation to 2 and start no drain; "
+                 "got {} {!r}".format(status, after_claim))
+            return
+        pass_("swap-status reports live drain detail, null idle fields, six "
+              "scalars, and a generation independent of the drain epoch")
     finally:
         stop_streaming.set()
         cleanup()
@@ -782,6 +869,9 @@ def test_second_press_refused_409():
         fail("Failed to set up test")
         return
     try:
+        # Claim ONCE and share the token across every press: a second claim
+        # would retire this session and muddle the single-flight assertions.
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         client = _stream_request_in_thread(proxy_port, out)
         if not first_chunk.wait(5):
@@ -791,18 +881,21 @@ def test_second_press_refused_409():
         t1 = threading.Thread(
             target=lambda: first.update(
                 zip(("status", "data"), _admin_post(
-                    proxy_port, "/admin/api/switch", _switch_body("p2")))),
+                    proxy_port, "/admin/api/switch", _switch_body("p2"),
+                    session_token=token))),
             daemon=True)
         t1.start()
         if _wait_admin_swapping(proxy_port) is None:
             fail("first swap never became visible")
             return
-        s2, d2 = _admin_post(proxy_port, "/admin/api/switch", _switch_body("p3"))
+        s2, d2 = _admin_post(proxy_port, "/admin/api/switch", _switch_body("p3"),
+                             session_token=token)
         if s2 == 409 and b"config_swap_in_progress" in d2.encode():
             pass_("second switch refused 409 config_swap_in_progress")
         else:
             fail("second switch must be refused 409, got {}: {}".format(s2, d2))
-        s3, d3 = _admin_post(proxy_port, "/admin/api/reload", {})
+        s3, d3 = _admin_post(proxy_port, "/admin/api/reload", {},
+                             session_token=token)
         if s3 == 409 and b"config_swap_in_progress" in d3.encode():
             pass_("concurrent reload refused 409 (shared single-flight)")
         else:
@@ -909,6 +1002,9 @@ def test_concurrent_presses_single_flight():
         fail("Failed to set up test")
         return
     try:
+        # One claim, shared by both concurrent presses (a second claim would
+        # retire the first press's token mid-race).
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         client = _stream_request_in_thread(proxy_port, out, body={
             "model": "sonnet", "stream": True,
@@ -923,7 +1019,8 @@ def test_concurrent_presses_single_flight():
         def do_reload():
             try:
                 reload_out.update(zip(("status", "data"), _admin_post(
-                    proxy_port, "/admin/api/reload", {}, timeout=30)))
+                    proxy_port, "/admin/api/reload", {}, timeout=30,
+                    session_token=token)))
             except Exception as e:
                 reload_out["error"] = str(e)
 
@@ -931,7 +1028,7 @@ def test_concurrent_presses_single_flight():
             try:
                 switch_out.update(zip(("status", "data"), _admin_post(
                     proxy_port, "/admin/api/switch", _switch_body("p2"),
-                    timeout=30)))
+                    timeout=30, session_token=token)))
             except Exception as e:
                 switch_out["error"] = str(e)
 
@@ -1135,6 +1232,8 @@ def test_reload_does_not_revert_concurrent_switch():
 
             forwarder._drain.drain = concurrent_switch_completes
 
+            from claude_retry_proxy import admin_session
+            session_token, _gen = admin_session._session.claim()
             captured = []
             handler = object.__new__(srv.ProxyHandler)
             handler.path = "/admin/api/reload"
@@ -1142,6 +1241,7 @@ def test_reload_does_not_revert_concurrent_switch():
             handler.headers = {
                 "Content-Length": "0",
                 "Origin": "http://127.0.0.1:{}".format(srv.SETTINGS.port),
+                admin_session.ADMIN_SESSION_HEADER: session_token,
             }
             handler.rfile = io.BytesIO(b"")
             handler.wfile = io.BytesIO()
@@ -1220,6 +1320,7 @@ def test_request_blocked_at_admission_not_evicted():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         straggler = _stream_request_in_thread(proxy_port, out)
         if not held.wait(5):
@@ -1229,7 +1330,8 @@ def test_request_blocked_at_admission_not_evicted():
         sw = threading.Thread(
             target=lambda: switch_out.update(
                 zip(("status", "data"), _admin_post(
-                    proxy_port, "/admin/api/switch", _switch_body("p2")))),
+                    proxy_port, "/admin/api/switch", _switch_body("p2"),
+                    session_token=token))),
             daemon=True)
         sw.start()
         if _wait_admin_swapping(proxy_port) is None:

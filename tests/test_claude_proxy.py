@@ -14,6 +14,7 @@ from test_tier_routing import ALL_TESTS as TIER_ROUTING_TESTS
 from test_config_keys import ALL_TESTS as CONFIG_KEYS_TESTS
 from test_config_split import ALL_TESTS as CONFIG_SPLIT_TESTS
 from test_admin import ALL_TESTS as ADMIN_TESTS
+from test_admin_session import ALL_TESTS as ADMIN_SESSION_TESTS
 from test_admin_switch import ALL_TESTS as ADMIN_SWITCH_TESTS
 from test_admin_swap import ALL_TESTS as ADMIN_SWAP_TESTS
 from test_admin_write import ALL_TESTS as ADMIN_WRITE_TESTS
@@ -50,6 +51,7 @@ ALL_TESTS = (
     CONFIG_KEYS_TESTS +
     CONFIG_SPLIT_TESTS +
     ADMIN_TESTS +
+    ADMIN_SESSION_TESTS +
     ADMIN_SWITCH_TESTS +
     ADMIN_SWAP_TESTS +
     ADMIN_WRITE_TESTS +

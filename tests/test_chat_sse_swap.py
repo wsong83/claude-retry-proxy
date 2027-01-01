@@ -6,6 +6,7 @@ Part of the claude-retry-proxy suite; runnable standalone.
 import threading
 import time
 from _harness import (
+    _admin_claim,
     _admin_post,
     _cc,
     _mode_tiers,
@@ -122,6 +123,7 @@ def test_chat_sse_swap_evicts_pre_finish():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         client = _chat_stream_in_thread(proxy_port, out)
         if not _wait_upstream_request(mock_servers, "p"):
@@ -131,7 +133,8 @@ def test_chat_sse_swap_evicts_pre_finish():
         sw = threading.Thread(
             target=lambda: switch_out.update(zip(
                 ("status", "data"),
-                _admin_post(proxy_port, "/admin/api/switch", _CHAT_SWITCH_TO_Q))),
+                _admin_post(proxy_port, "/admin/api/switch", _CHAT_SWITCH_TO_Q,
+                            session_token=token))),
             daemon=True)
         sw.start()
         if _wait_admin_swapping(proxy_port) is None:
@@ -210,6 +213,7 @@ def test_chat_sse_swap_abort_in_drain_window():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         client = _chat_stream_in_thread(proxy_port, out)
         if not _wait_upstream_request(mock_servers, "p"):
@@ -219,7 +223,8 @@ def test_chat_sse_swap_abort_in_drain_window():
         sw = threading.Thread(
             target=lambda: switch_out.update(zip(
                 ("status", "data"),
-                _admin_post(proxy_port, "/admin/api/switch", _CHAT_SWITCH_TO_Q))),
+                _admin_post(proxy_port, "/admin/api/switch", _CHAT_SWITCH_TO_Q,
+                            session_token=token))),
             daemon=True)
         sw.start()
         if _wait_admin_swapping(proxy_port) is None:
@@ -298,6 +303,7 @@ def test_chat_sse_eviction_stranded_sentinel_never_flushes():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
         client = _chat_stream_in_thread(proxy_port, out)
         if not _wait_upstream_request(mock_servers, "p"):
@@ -307,7 +313,8 @@ def test_chat_sse_eviction_stranded_sentinel_never_flushes():
         sw = threading.Thread(
             target=lambda: switch_out.update(zip(
                 ("status", "data"),
-                _admin_post(proxy_port, "/admin/api/switch", _CHAT_SWITCH_TO_Q))),
+                _admin_post(proxy_port, "/admin/api/switch", _CHAT_SWITCH_TO_Q,
+                            session_token=token))),
             daemon=True)
         sw.start()
         if _wait_admin_swapping(proxy_port) is None:
@@ -397,6 +404,7 @@ def test_chat_sse_post_swap_straggler_dies_retryably():
             fail("{}: failed to set up test".format(label))
             return False
         try:
+            _, token, _ = _admin_claim(proxy_port)
             out = {}
             client = _chat_stream_in_thread(proxy_port, out)
             if not _wait_upstream_request(mock_servers, "p"):
@@ -406,7 +414,8 @@ def test_chat_sse_post_swap_straggler_dies_retryably():
             sw = threading.Thread(
                 target=lambda: switch_out.update(zip(
                     ("status", "data"),
-                    _admin_post(proxy_port, "/admin/api/switch", _CHAT_SWITCH_TO_Q))),
+                    _admin_post(proxy_port, "/admin/api/switch", _CHAT_SWITCH_TO_Q,
+                                session_token=token))),
                 daemon=True)
             sw.start()
             if _wait_admin_swapping(proxy_port) is None:

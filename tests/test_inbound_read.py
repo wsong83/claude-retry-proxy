@@ -51,6 +51,7 @@ ordering; compliance here is by construction.
 Part of the claude-retry-proxy suite; runnable standalone.
 """
 from _harness import (
+    _admin_claim,
     _admin_post,
     _mode_tiers,
     _send_proxy_request,
@@ -492,13 +493,22 @@ def test_inbound_body_read_timeout_main_path():
 
 
 def test_inbound_body_read_timeout_admin_path():
-    """A stalled declared body on the admin switch is a flat 408 and released.
+    """A stalled declared body on the admin switch: 409 tokenless, flat 408 with a token.
 
     The admin surface keeps its documented exclusion from the Anthropic
     envelope: the 408 is the flat {"error","code"} pair with the same
     inbound_body_timeout discriminator the nesting rejection uses. The
     request_id is minted before the read so the timeout path traces, and a
     valid switch afterwards proves the endpoint still works.
+
+    Parameterized on token presence over ONE stalled-admin fixture (the session
+    gate sits BEFORE the body read):
+      - tokenless: the gate refuses 409 admin_session_retired promptly — the
+        declared body is never read (no 408, elapsed well under the read bound,
+        no trace request entry);
+      - token-bearing: the same stalled request reaches the bounded read and
+        answers the flat 408 at its bound, traced once, and a valid
+        token-bearing press still succeeds.
     """
     print("\n--- Test: Inbound Body Read Timeout — Admin Path ---")
     temp_dir, proxy_port, proc, mock_servers, trace_file, cleanup = \
@@ -507,49 +517,90 @@ def test_inbound_body_read_timeout_admin_path():
         fail("Failed to set up the stall proxy")
         return
     try:
-        request = (
-            b"POST /admin/api/switch HTTP/1.0\r\n"
-            b"Host: 127.0.0.1\r\n"
-            b"Origin: http://127.0.0.1:" + str(proxy_port).encode() + b"\r\n"
-            b"Content-Type: application/json\r\n"
-            b"Content-Length: 20\r\n"
-            b"\r\n")
-        raw, elapsed = _stalled_exchange(proxy_port, request)
-        status = _http_status(raw)
-        if status != 408:
-            fail("a stalled admin switch body must be answered 408, got "
-                 "status {!r} after {:.1f}s ({!r})".format(
-                     status, elapsed,
-                     raw.split(b"\r\n", 1)[0][:120]))
-            return
-        if elapsed > RESPONSE_CEILING_SECONDS:
-            fail("the 408 arrived after {:.1f}s, past the {:.0f}s "
-                 "ceiling".format(elapsed, RESPONSE_CEILING_SECONDS))
-            return
-        if elapsed < READ_TIMEOUT_FLOOR - 2:
-            fail("the 408 arrived after {:.1f}s — before the armed {}s bound "
-                 "could have elapsed".format(elapsed, READ_TIMEOUT_FLOOR))
-            return
-        pass_("408 answered after {:.1f}s (bound {}s)".format(
-            elapsed, READ_TIMEOUT_FLOOR))
+        _, token, _ = _admin_claim(proxy_port)
+        for with_token in (False, True):
+            label = "token-bearing" if with_token else "tokenless"
+            request = (
+                b"POST /admin/api/switch HTTP/1.0\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Origin: http://127.0.0.1:" + str(proxy_port).encode() + b"\r\n"
+                b"Content-Type: application/json\r\n"
+                + (b"X-Admin-Session: " + token.encode("ascii") + b"\r\n"
+                   if with_token else b"")
+                + b"Content-Length: 20\r\n"
+                b"\r\n")
+            raw, elapsed = _stalled_exchange(proxy_port, request)
+            status = _http_status(raw)
 
-        try:
-            data = json.loads(_response_body(raw))
-        except Exception as e:
-            fail("the admin 408 body is not JSON: {} ({!r})".format(
-                e, _response_body(raw)[:200]))
-            return
-        if set(data) != {"error", "code"}:
-            fail("the admin 408 must keep the flat {{'error','code'}} shape, "
-                 "got keys {!r}".format(sorted(data)))
-            return
-        if (data.get("code") != "inbound_body_timeout"
-                or data.get("error") != "inbound body read timed out"):
-            fail("expected the documented flat refusal, got {!r}".format(data))
-            return
-        pass_("408 body: flat {'error','code'} with inbound_body_timeout")
+            if not with_token:
+                if status != 409:
+                    fail("tokenless stalled switch must be refused 409 by the "
+                         "session gate, never reach the 408 read path; got "
+                         "status {!r} after {:.1f}s ({!r})".format(
+                             status, elapsed,
+                             raw.split(b"\r\n", 1)[0][:120]))
+                    return
+                if elapsed >= READ_TIMEOUT_FLOOR - 2:
+                    fail("tokenless stalled switch took {:.1f}s — it waited on "
+                         "the body read instead of refusing at the gate".format(
+                             elapsed))
+                    return
+                try:
+                    data = json.loads(_response_body(raw))
+                except Exception as e:
+                    fail("the tokenless 409 body is not JSON: {} ({!r})".format(
+                        e, _response_body(raw)[:200]))
+                    return
+                err = data.get("error") if isinstance(data, dict) else None
+                if (not isinstance(err, dict)
+                        or err.get("type") != "api_error"
+                        or err.get("code") != "admin_session_retired"):
+                    fail("the tokenless 409 must carry the "
+                         "admin_session_retired envelope, got {!r}".format(data))
+                    return
+                pass_("tokenless stalled switch refused 409 admin_session_retired "
+                       "in {:.2f}s (no body read)".format(elapsed))
+                continue
+
+            if status != 408:
+                fail("a stalled admin switch body must be answered 408, got "
+                     "status {!r} after {:.1f}s ({!r})".format(
+                         status, elapsed,
+                         raw.split(b"\r\n", 1)[0][:120]))
+                return
+            if elapsed > RESPONSE_CEILING_SECONDS:
+                fail("the 408 arrived after {:.1f}s, past the {:.0f}s "
+                     "ceiling".format(elapsed, RESPONSE_CEILING_SECONDS))
+                return
+            if elapsed < READ_TIMEOUT_FLOOR - 2:
+                fail("the 408 arrived after {:.1f}s — before the armed {}s bound "
+                     "could have elapsed".format(elapsed, READ_TIMEOUT_FLOOR))
+                return
+            pass_("408 answered after {:.1f}s (bound {}s)".format(
+                elapsed, READ_TIMEOUT_FLOOR))
+
+            try:
+                data = json.loads(_response_body(raw))
+            except Exception as e:
+                fail("the admin 408 body is not JSON: {} ({!r})".format(
+                    e, _response_body(raw)[:200]))
+                return
+            if set(data) != {"error", "code"}:
+                fail("the admin 408 must keep the flat {{'error','code'}} shape, "
+                     "got keys {!r}".format(sorted(data)))
+                return
+            if (data.get("code") != "inbound_body_timeout"
+                    or data.get("error") != "inbound body read timed out"):
+                fail("expected the documented flat refusal, got {!r}".format(data))
+                return
+            pass_("408 body: flat {'error','code'} with inbound_body_timeout")
 
         entries = _request_entries(trace_file, "/admin/api/switch")
+        if [e for e in entries if e.get("http_status") == 409]:
+            fail("the gate refusal must not emit a request trace entry: "
+                 "{}".format([(e.get("path"), e.get("http_status"))
+                              for e in entries]))
+            return
         stalled = [e for e in entries if e.get("http_status") == 408]
         if len(stalled) != 1:
             fail("expected exactly one trace request entry for the admin "
@@ -570,7 +621,8 @@ def test_inbound_body_read_timeout_admin_path():
               "measured latency")
 
         status, data_raw = _admin_post(
-            proxy_port, "/admin/api/switch", {"tiers": _mode_tiers()})
+            proxy_port, "/admin/api/switch", {"tiers": _mode_tiers()},
+            session_token=token)
         if status != 200:
             fail("the admin switch is unhealthy after the 408: a valid press "
                  "returned {} ({!r})".format(status, data_raw[:200]))

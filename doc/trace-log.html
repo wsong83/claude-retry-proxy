@@ -20,8 +20,8 @@ entries alongside it. Requests rejected before forwarding write nothing when the
 before the body is read — a malformed <code>Content-Length</code> — and admin API calls never write
 a <code>request</code> entry <em>except</em> the body-read timeout below; the rejections decided
 at the body read or after it do write one: the inbound-body 408 (<code>inbound_body_timeout</code>;
-decided <em>during</em> the read — the declared body never fully arrived; both read sites write
-it, the admin switch branch included), the oversized-body 413, the nesting-limit 400, and the
+decided <em>during</em> the read — the declared body never fully arrived; all three read sites
+write it, the admin switch and session branches included), the oversized-body 413, the nesting-limit 400, and the
 pre-routing 400s for an
 unrecognised model, method or path, each with the shape noted under the entry schema above.
 The header-phase timeout — a stall on the request line or headers, before any request exists —

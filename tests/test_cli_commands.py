@@ -10,7 +10,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from _harness import CLAUDE_PROXY, _backup_proxy_state, _cli_start_with_plain_keys, _close_child_stdin, _create_test_config, _create_test_keys_plain, _read_child_stderr, _remove_test_state_file, _restore_proxy_state, _send_proxy_request, _start_mock_upstream, _start_proxy_server_directly, cleanup_lock_files, fail, find_free_port, info, pass_, proxy_status, run_cli, warn
+from _harness import CLAUDE_PROXY, _admin_claim, _admin_post, _backup_proxy_state, _cli_start_with_plain_keys, _close_child_stdin, _create_test_config, _create_test_keys_plain, _read_child_stderr, _remove_test_state_file, _restore_proxy_state, _send_proxy_request, _start_mock_upstream, _start_proxy_server_directly, cleanup_lock_files, fail, find_free_port, info, pass_, proxy_status, run_cli, warn
 
 
 def _wait_port_closed(port, timeout=10):
@@ -202,6 +202,14 @@ def test_cli_reload():
                 json.dump({"models": {"p": ["claude-haiku-4-5", "claude-opus-5",
                                             "model-a", "model-b"]}}, f)
 
+            # A page session claimed BEFORE the CLI reload is retired by it:
+            # the CLI claims its own session first (newest claimant wins), so
+            # the prior token fails a write with 409 admin_session_retired.
+            claim_status, page_token, _gen = _admin_claim(port)
+            if claim_status != 200 or not page_token:
+                fail(f"admin page claim before reload failed: {claim_status} {page_token!r}")
+                return
+
             # Run claude-retry-proxy reload (no --port; reads from proxy-state.json)
             result = subprocess.run(CLAUDE_PROXY + ["reload"],
                                     capture_output=True, text=True, timeout=10)
@@ -209,6 +217,21 @@ def test_cli_reload():
                 fail(f"reload exited {result.returncode}: {result.stdout} {result.stderr}")
                 return
             pass_("claude-retry-proxy reload exited 0")
+
+            # The CLI's claim retired the page session claimed just above.
+            status, data = _admin_post(
+                port, "/admin/api/switch",
+                {"tiers": {"haiku": {"provider": "p", "model": "claude-haiku-4-5"},
+                           "sonnet": {"provider": "p", "model": "model-a"},
+                           "opus": {"provider": "p", "model": "claude-opus-5"}}},
+                session_token=page_token)
+            if status == 409 and "admin_session_retired" in data:
+                pass_("the CLI reload claimed its own session and retired the "
+                      "open page token (409 admin_session_retired)")
+            else:
+                fail("the pre-reload page token must be retired by the CLI "
+                     "reload (409 admin_session_retired), got {}: {}".format(
+                         status, data[:200]))
             if "Providers reloaded successfully" in result.stdout:
                 pass_("reload headline names the provider refresh")
             else:

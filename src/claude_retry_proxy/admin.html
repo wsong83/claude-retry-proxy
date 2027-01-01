@@ -50,8 +50,8 @@
             </div>
             <div id="tiers-container"></div>
             <div style="margin-top: 1.5rem;">
-                <button id="apply-btn" onclick="saveConfig()">Apply Config</button>
-                <button id="reload-btn" class="secondary" onclick="reloadConfig()">Reload Providers</button>
+                <button id="apply-btn" disabled onclick="saveConfig()">Apply Config</button>
+                <button id="reload-btn" class="secondary" disabled onclick="reloadConfig()">Reload Providers</button>
             </div>
             <div id="status" class="status"></div>
         </div>
@@ -78,6 +78,16 @@
         // Status stack entries, newest first. Each carries its own expiry
         // timer; a sticky entry has none.
         let statusEntries = [];
+        // Page-level admin session state: both null until a validated claim
+        // response has landed. sessionToken is consumed ONLY as the
+        // X-Admin-Session request-header value; sessionGeneration is the
+        // value the swap-status piggyback compares. Neither is ever written
+        // to a DOM node, status line, or console output.
+        let sessionToken = null;
+        let sessionGeneration = null;
+        // Set once a retirement has been painted; the page is permanently
+        // inert from then on.
+        let pageRetired = false;
 
         // Numeric-only rendering of the swap detail the server returns.
         // Never interpolate a raw response string here.
@@ -100,6 +110,43 @@
                 return err.message || 'Unknown error';
             }
             return err || 'Unknown error';
+        }
+
+        // Claim the admin session FIRST, before anything else loads. The
+        // response is validated before either page-level value is touched:
+        // `token` a non-empty string and `generation` a real integer. Any
+        // deviation — transport failure, non-200, malformed body — is a claim
+        // failure: the page paints a sticky error, locks the switch surface,
+        // and never calls loadConfig() (the tier row never renders and the
+        // page stays inert through the press entry guards).
+        async function claimSession() {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 5000);
+            try {
+                const resp = await fetch('/admin/api/session', {
+                    method: 'POST',
+                    headers: { 'Origin': window.location.origin },
+                    signal: controller.signal
+                });
+                if (!resp.ok) {
+                    throw new Error('claim response was not ok');
+                }
+                const data = await resp.json();
+                if (!data || typeof data.token !== 'string' || !data.token ||
+                    !Number.isInteger(data.generation)) {
+                    throw new Error('malformed claim response');
+                }
+                sessionToken = data.token;
+                sessionGeneration = data.generation;
+            } catch (e) {
+                showStatus('error', 'could not claim an admin session — reload the page', true);
+                setSwapControlsDisabled(true);
+                return;
+            } finally {
+                clearTimeout(timer);
+            }
+            setSwapControlsDisabled(false);
+            loadConfig();
         }
 
         async function loadProviderModes() {
@@ -193,6 +240,12 @@
                 // onchange handles provider switches)
                 populateKeys(tier);
             });
+            if (pageRetired) {
+                // renderTiers rebuilds the nine selects as fresh ENABLED
+                // nodes: re-apply the grey-out on a retired page, or any
+                // post-retirement re-render would undo it without an unlock.
+                setSwapControlsDisabled(true);
+            }
         }
 
         function populateModels(tier) {
@@ -241,6 +294,17 @@
         }
 
         async function saveConfig() {
+            // Entry guards: a retired page is inert, and a press requires a
+            // SUCCESSFUL session claim — the buttons are inert both while the
+            // claim is pending and after it failed.
+            if (pageRetired) {
+                return;
+            }
+            if (!(typeof sessionToken === 'string' && sessionToken &&
+                  typeof sessionGeneration === 'number')) {
+                showStatus('error', 'could not claim an admin session — reload the page', true);
+                return;
+            }
             // The tier selects exist only after renderTiers() has run, and the
             // failing initial-load path never reaches it. Reading one would
             // throw above this function's try, surfacing as an unhandled
@@ -315,6 +379,9 @@
                     // The press already wrote its terminal line: bail out.
                     return;
                 }
+                if (pageRetired) {
+                    return;
+                }
                 try {
                     const resp = await fetch('/admin/api/swap-status');
                     if (!resp.ok) {
@@ -326,6 +393,14 @@
                         // poll response is in flight (the callback's top
                         // check ran before the awaits). Re-check here so a
                         // late response never repaints over that line.
+                        return;
+                    }
+                    if (pageRetired) {
+                        return;
+                    }
+                    if (Number.isInteger(st.generation) && Number.isInteger(sessionGeneration) &&
+                        st.generation !== sessionGeneration) {
+                        retirePage();
                         return;
                     }
                     if (st.swapping && st.inflight > 0 && st.silence_s !== null) {
@@ -341,7 +416,8 @@
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
-                        'Origin': window.location.origin
+                        'Origin': window.location.origin,
+                        'X-Admin-Session': sessionToken
                     },
                     body: JSON.stringify(newConfig)
                 });
@@ -350,21 +426,30 @@
                 if (resp.ok) {
                     showStatus('success', 'Configuration saved successfully' +
                         swapDetail(result));
+                    reassertRetireWarning();
                     config.tiers = newConfig.tiers;
                 } else if (result && result.error && result.error.code === 'config_swap_in_progress') {
                     // Single-flight refusal: a swap this page did not press is in flight.
                     // Hand off to the attach watcher — the controls stay locked and its
                     // progress stays visible; the watcher re-renders the tier row on
                     // completion, so the operator re-enters their changes against a
-                    // baseline that matches the server.
-                    attachToInFlightSwap('a config swap is already in progress — ',
-                        'the in-flight config swap completed — the tier list has been refreshed; make your changes again');
-                } else {
+                    // baseline that matches the server. A retired page never attaches.
+                    if (!pageRetired) {
+                        attachToInFlightSwap('a config swap is already in progress — ',
+                            'the in-flight config swap completed — the tier list has been refreshed; make your changes again');
+                    }
+                } else if (result && result.error && result.error.code === 'admin_session_retired') {
+                    // Authoritative retirement detection: the server refused
+                    // this write because a newer session claimed the page.
+                    retirePage();
+                } else if (!pageRetired) {
                     showStatus('error', 'Error: ' + errorText(result));
                 }
             } catch (e) {
                 swapSettled = true;
-                showStatus('error', 'Failed to save: ' + e.message);
+                if (!pageRetired) {
+                    showStatus('error', 'Failed to save: ' + e.message);
+                }
             } finally {
                 // Must run on reject too: a network-level failure rejects the
                 // fetch promise, and a clear wired only into the resolve path
@@ -380,12 +465,27 @@
                 // The 409 branch hands off to the attach watcher, which owns the locked
                 // state until that swap ends; every other terminal path unlocks here.
                 if (attachPollHandle === null) {
-                    setSwapControlsDisabled(false);
+                    if (!pageRetired) {
+                        setSwapControlsDisabled(false);
+                    }
                 }
             }
         }
 
         async function reloadConfig() {
+            // Entry guards: a retired page is inert, and a press requires a
+            // SUCCESSFUL session claim. Gated on the session state only — the
+            // rendered-row guard stays out here so the documented
+            // config-load-failure rescue (re-fetch and re-render) survives; a
+            // claim-failed page is inert through the claim gate alone.
+            if (pageRetired) {
+                return;
+            }
+            if (!(typeof sessionToken === 'string' && sessionToken &&
+                  typeof sessionGeneration === 'number')) {
+                showStatus('error', 'could not claim an admin session — reload the page', true);
+                return;
+            }
             // Same pending-apply treatment as saveConfig (see there).
             if (swapPollHandle !== null) {
                 clearInterval(swapPollHandle);
@@ -396,6 +496,9 @@
             swapPollHandle = setInterval(async () => {
                 if (swapSettled) {
                     // The press already wrote its terminal line: bail out.
+                    return;
+                }
+                if (pageRetired) {
                     return;
                 }
                 try {
@@ -409,6 +512,14 @@
                         // poll response is in flight (the callback's top
                         // check ran before the awaits). Re-check here so a
                         // late response never repaints over that line.
+                        return;
+                    }
+                    if (pageRetired) {
+                        return;
+                    }
+                    if (Number.isInteger(st.generation) && Number.isInteger(sessionGeneration) &&
+                        st.generation !== sessionGeneration) {
+                        retirePage();
                         return;
                     }
                     if (st.swapping && st.inflight > 0 && st.silence_s !== null) {
@@ -426,7 +537,10 @@
             try {
                 const resp = await fetch('/admin/api/reload', {
                     method: 'POST',
-                    headers: { 'Origin': window.location.origin }
+                    headers: {
+                        'Origin': window.location.origin,
+                        'X-Admin-Session': sessionToken
+                    }
                 });
                 const result = await resp.json();
                 swapSettled = true;
@@ -435,15 +549,25 @@
                     renderTiers();
                     showStatus('success', 'Providers reloaded from models.json' +
                         swapDetail(result));
+                    reassertRetireWarning();
                 } else if (result && result.error && result.error.code === 'config_swap_in_progress') {
                     // Single-flight refusal: a swap this page did not press is in flight.
                     // Hand off to the attach watcher — the controls stay locked and its
                     // progress stays visible; the watcher re-renders the tier row on
                     // completion, so the operator re-enters their changes against a
-                    // baseline that matches the server.
-                    attachToInFlightSwap('a config swap is already in progress — ',
-                        'the in-flight config swap completed — press Reload Providers again to refresh');
+                    // baseline that matches the server. A retired page never attaches.
+                    if (!pageRetired) {
+                        attachToInFlightSwap('a config swap is already in progress — ',
+                            'the in-flight config swap completed — press Reload Providers again to refresh');
+                    }
+                } else if (result && result.error && result.error.code === 'admin_session_retired') {
+                    // Authoritative retirement detection: the server refused
+                    // this write because a newer session claimed the page.
+                    retirePage();
                 } else if (result && result.error && result.error.code === 'config_reload_stale') {
+                    if (pageRetired) {
+                        return;
+                    }
                     // A concurrent switch completed while this reload's candidate was
                     // being prepared, so the tier row on screen predates it. Re-read it
                     // before unlocking, or the next Apply writes that pre-switch baseline
@@ -458,12 +582,14 @@
                             'the tier list could not be re-read — reload this page before applying',
                             true);
                     }
-                } else {
+                } else if (!pageRetired) {
                     showStatus('error', 'Error: ' + errorText(result));
                 }
             } catch (e) {
                 swapSettled = true;
-                showStatus('error', 'Failed to reload providers: ' + e.message);
+                if (!pageRetired) {
+                    showStatus('error', 'Failed to reload providers: ' + e.message);
+                }
             } finally {
                 clearInterval(swapPollHandle);
                 swapPollHandle = null;
@@ -473,7 +599,9 @@
                 // The 409 branch hands off to the attach watcher, which owns the locked
                 // state until that swap ends; every other terminal path unlocks here.
                 if (attachPollHandle === null && !reloadStaleUnresolved) {
-                    setSwapControlsDisabled(false);
+                    if (!pageRetired) {
+                        setSwapControlsDisabled(false);
+                    }
                 }
             }
         }
@@ -541,6 +669,42 @@
                 line.textContent = e.text;
                 el.appendChild(line);
             });
+        }
+
+        const RETIRE_MESSAGE = 'Another admin session has taken over this page — writes from here are refused. Reload this page to take control.';
+
+        // Retire the page: another admin session has claimed the server. Idempotent
+        // (guarded by pageRetired); there is no take-over button and no re-claim call
+        // — reloading the page is the only recovery. Clears both interval handles (the
+        // attach watcher's completion branch can then never run its unlock) and removes
+        // the orphaned keyed status entries, so no frozen 'config swap in progress — …'
+        // line sits beneath the warning forever.
+        function retirePage() {
+            if (pageRetired) {
+                return;
+            }
+            pageRetired = true;
+            if (swapPollHandle !== null) {
+                clearInterval(swapPollHandle);
+                swapPollHandle = null;
+            }
+            if (attachPollHandle !== null) {
+                clearInterval(attachPollHandle);
+                attachPollHandle = null;
+            }
+            removeStatusKey('attach-wait');
+            removeStatusKey('swap-wait');
+            setSwapControlsDisabled(true);
+            showStatus('error', RETIRE_MESSAGE, true);
+        }
+
+        // A success paint clears the status stack (showStatus's literal success-clear);
+        // on a retired page the retirement warning must survive it, so re-append the
+        // warning after the success entry.
+        function reassertRetireWarning() {
+            if (pageRetired) {
+                showStatus('error', RETIRE_MESSAGE, true);
+            }
         }
 
         // Live pending line from a swap-status payload. prefix differs by context:
@@ -611,6 +775,9 @@
         // press from the values still on screen would write back a pre-swap
         // baseline (the same hazard the 409 refusal used to prevent by refusing).
         function attachToInFlightSwap(prefix, doneText) {
+            if (pageRetired) {
+                return;
+            }
             if (attachPollHandle !== null) {
                 return;
             }
@@ -622,6 +789,9 @@
             attachPollHandle = setInterval(async () => {
                 if (myGeneration !== attachGeneration) {
                     // A later attach owns the page now: only ever bail out.
+                    return;
+                }
+                if (pageRetired) {
                     return;
                 }
                 try {
@@ -636,11 +806,19 @@
                         // watcher must never repaint over the terminal line.
                         return;
                     }
+                    if (pageRetired) {
+                        return;
+                    }
                     attachPollFailures = 0;
                     if (settled) {
                         // A sibling tick of THIS attach already settled: its
                         // terminal line stands, and the interval is cleared so
                         // nothing would correct a repaint here.
+                        return;
+                    }
+                    if (Number.isInteger(st.generation) && Number.isInteger(sessionGeneration) &&
+                        st.generation !== sessionGeneration) {
+                        retirePage();
                         return;
                     }
                     if (!st.swapping) {
@@ -653,12 +831,27 @@
                         // truthful. Cleared implicitly: a new attach makes a new
                         // closure.
                         settled = true;
+                        // Retirement re-check BEFORE the re-render fetch: a
+                        // retired page skips the pointless fetch (retirePage()
+                        // already owns interval clearing and keyed-entry
+                        // removal).
+                        if (pageRetired) {
+                            return;
+                        }
                         const refreshed = await refreshTiersFromServer();
+                        // Re-check after the await: retirement can land while
+                        // it is in flight. renderTiers()' re-lock covers the
+                        // grey-out; this return prevents the unlock and the
+                        // success line.
+                        if (pageRetired) {
+                            return;
+                        }
                         clearInterval(attachPollHandle);
                         attachPollHandle = null;
                         if (refreshed) {
                             setSwapControlsDisabled(false);
                             showStatus('success', doneText);
+                            reassertRetireWarning();
                         } else {
                             removeStatusKey('attach-wait');
                             // The tier row could not be re-read, so it may
@@ -685,6 +878,10 @@
         // continues, and the controls stay locked — an unreadable status is not
         // evidence that no swap is running.
         function noteAttachPollFailure(prefix) {
+            // Chokepoint guard (review-attach-watcher-keyed-entry): a retired page must not re-create the keyed attach-wait entry.
+            if (pageRetired) {
+                return;
+            }
             attachPollFailures += 1;
             if (attachPollFailures === 5) {
                 showStatus('pending', prefix +
@@ -717,6 +914,14 @@
                 if (swapPollHandle !== null || attachPollHandle !== null || swapSettled) {
                     return;
                 }
+                if (pageRetired) {
+                    return;
+                }
+                if (Number.isInteger(st.generation) && Number.isInteger(sessionGeneration) &&
+                    st.generation !== sessionGeneration) {
+                    retirePage();
+                    return;
+                }
                 if (st.swapping) {
                     attachToInFlightSwap('config swap in progress — ',
                         'the in-flight config swap completed — the tier list has been refreshed');
@@ -742,14 +947,19 @@
                     if (swapPollHandle !== null || attachPollHandle !== null || swapSettled) {
                         setSwapControlsDisabled(true);
                     }
+                    if (pageRetired) {
+                        setSwapControlsDisabled(true);
+                    }
                 }
             } catch (e) {
                 // Cosmetic — a failed check must not brick the page.
             }
         }
 
-        // Load config on page load
-        loadConfig();
+        // Claim the admin session FIRST; loadConfig() runs only after a
+        // validated claim (a claim failure leaves the page inert, tier row
+        // unrendered).
+        claimSession();
     </script>
 </body>
 </html>

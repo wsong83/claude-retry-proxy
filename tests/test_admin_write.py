@@ -22,7 +22,14 @@ def _drive_post_in_process(srv, path, body_bytes, client_port=55557):
     already uses: the handler's globals are module state, so these tests can put
     the exact interleaving they need on it rather than racing a live server.
     Returns the list of (status, body) tuples `_send_response` was called with.
+
+    The admin config-write endpoints sit behind the session gate, so every drive
+    seeds a FRESH claim on the process-global admin_session singleton and
+    injects it as X-Admin-Session (re-claim per drive: an earlier drive's claim
+    retired every prior token).
     """
+    from claude_retry_proxy import admin_session
+    token, _generation = admin_session._session.claim()
     captured = []
     handler = object.__new__(srv.ProxyHandler)
     handler.path = path
@@ -30,6 +37,7 @@ def _drive_post_in_process(srv, path, body_bytes, client_port=55557):
     handler.headers = {
         "Content-Length": str(len(body_bytes)),
         "Origin": "http://127.0.0.1:{}".format(srv.SETTINGS.port),
+        admin_session.ADMIN_SESSION_HEADER: token,
     }
     # The admin switch branch routes its body read through
     # inbound_read.read_body_bounded, which arms/restores the socket

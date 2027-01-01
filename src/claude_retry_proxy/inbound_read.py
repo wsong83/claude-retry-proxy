@@ -2,11 +2,11 @@
 plan 2026-12-08-inbound-read-bounds; read wrapper added 2026-12-08,
 plan 2026-12-08-inbound-header-read-bound).
 
-read_body_bounded bounds the client-declared body read at its two
-call sites (do_POST in server.py, _admin_handle_switch in
-admin_api.py) — a client that sends complete headers, declares a
-body, and then stalls pins a ThreadingHTTPServer worker thread for
-up to one read gap per byte delivered (deferred issue
+read_body_bounded bounds the client-declared body read at its three
+call sites (do_POST in server.py, _admin_handle_switch and
+_admin_handle_session in admin_api.py) — a client that sends complete
+headers, declares a body, and then stalls pins a ThreadingHTTPServer
+worker thread for up to one read gap per byte delivered (deferred issue
 admin-body-read-timeout, found 2026-11-23; sibling on the main path
 found 2026-12-08). arm_inbound_reads wraps the inbound rfile itself
 (installed by ProxyHandler.setup), so the earlier request-line/header

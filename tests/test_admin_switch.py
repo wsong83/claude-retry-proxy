@@ -3,6 +3,7 @@
 Part of the claude-retry-proxy suite; runnable standalone.
 """
 from _harness import (
+    _admin_claim,
     _admin_get,
     _admin_post,
     _create_test_config,
@@ -54,6 +55,7 @@ def test_admin_api_switch():
         return
 
     try:
+        _, token, _ = _admin_claim(proxy_port)
         # Baseline: sonnet routes to p1
         status, resp_body = _send_proxy_request(proxy_port, body=json.dumps({
             "model": "sonnet", "messages": [{"role": "user", "content": "hi"}]}))
@@ -73,7 +75,8 @@ def test_admin_api_switch():
                 "opus": {"provider": "p1", "model": "claude-opus-5"},
             }
         }
-        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body)
+        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                                   session_token=token)
         if status != 200:
             fail(f"Switch returned {status}: {data}")
             return
@@ -150,6 +153,7 @@ def test_admin_api_switch_invalid_provider():
         return
 
     try:
+        _, token, _ = _admin_claim(proxy_port)
         switch_body = {
             "tiers": {
                 "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
@@ -157,7 +161,8 @@ def test_admin_api_switch_invalid_provider():
                 "opus": {"provider": "p", "model": "claude-opus-5"},
             }
         }
-        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body)
+        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                                   session_token=token)
         if status == 400:
             pass_(f"Switch with invalid provider returned 400")
         else:
@@ -194,6 +199,7 @@ def test_admin_api_switch_preserves_models():
         return
 
     try:
+        _, token, _ = _admin_claim(proxy_port)
         # POST switch with tiers only (no models field)
         switch_body = {
             "tiers": {
@@ -202,7 +208,8 @@ def test_admin_api_switch_preserves_models():
                 "opus": {"provider": "p", "model": "claude-opus-5"},
             }
         }
-        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body)
+        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                                   session_token=token)
         if status != 200:
             fail(f"Switch returned {status}: {data}")
             return
@@ -266,13 +273,15 @@ def test_admin_api_switch_missing_tier_rejected():
         return
 
     try:
+        _, token, _ = _admin_claim(proxy_port)
         switch_body = {
             "tiers": {
                 "haiku": {"provider": "p", "model": "claude-haiku-4-5"},
                 "sonnet": {"provider": "p", "model": "claude-sonnet-5"},
             }
         }
-        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body)
+        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                                   session_token=token)
         if status == 400:
             pass_(f"Switch with 2 tiers returned 400")
         else:
@@ -351,6 +360,7 @@ def test_admin_api_reload():
         shutil.rmtree(temp_dir, ignore_errors=True)
 
     try:
+        _, token, _ = _admin_claim(proxy_port)
         # Baseline: sonnet routes to model-a
         status, resp_body = _send_proxy_request(proxy_port, body=json.dumps({
             "model": "sonnet", "messages": [{"role": "user", "content": "hi"}]}))
@@ -376,7 +386,8 @@ def test_admin_api_reload():
             json.dump({"tiers": tiers_b}, f)
 
         # POST /admin/api/reload
-        status, data = _admin_post(proxy_port, "/admin/api/reload", {})
+        status, data = _admin_post(proxy_port, "/admin/api/reload", {},
+                                   session_token=token)
         if status == 200:
             pass_("Admin API reload with an added catalog model returned 200")
         else:
@@ -435,7 +446,8 @@ def test_admin_api_reload():
         # Catalog what drops the tier-pinned model -> 400, no swap
         with open(models_path, "w") as f:
             json.dump({"models": {"p": ["model-b"]}}, f)
-        status, data = _admin_post(proxy_port, "/admin/api/reload", {})
+        status, data = _admin_post(proxy_port, "/admin/api/reload", {},
+                                   session_token=token)
         if status == 400 and "not in the reloaded catalog" in data:
             pass_("Reload refused 400 when a tier's model is absent from the catalog")
         else:
@@ -455,7 +467,8 @@ def test_admin_api_reload():
 
         # Missing models.json -> 400
         os.remove(models_path)
-        status, data = _admin_post(proxy_port, "/admin/api/reload", {})
+        status, data = _admin_post(proxy_port, "/admin/api/reload", {},
+                                   session_token=token)
         if status == 400 and "models" in data:
             pass_("Reload refused 400 with missing models.json")
         else:
@@ -464,7 +477,8 @@ def test_admin_api_reload():
         # Malformed models.json -> 400
         with open(models_path, "w") as f:
             f.write("{not json")
-        status, data = _admin_post(proxy_port, "/admin/api/reload", {})
+        status, data = _admin_post(proxy_port, "/admin/api/reload", {},
+                                   session_token=token)
         if status == 400 and "models" in data:
             pass_("Reload refused 400 with malformed models.json")
         else:
@@ -497,7 +511,9 @@ def test_admin_reload_non_dict_extra_tier():
         return
 
     try:
-        status, data = _admin_post(proxy_port, "/admin/api/reload", {})
+        _, token, _ = _admin_claim(proxy_port)
+        status, data = _admin_post(proxy_port, "/admin/api/reload", {},
+                                   session_token=token)
         if status == 400 and "tier 'preview' is not an object" in data:
             pass_("Non-dict extra tier refused with its own 400")
         elif status == 400:
@@ -552,6 +568,7 @@ def test_admin_switch_preserves_disable_retry_flag():
 
         try:
             import http.client as _hc
+            _, token, _ = _admin_claim(proxy_port)
             # Apply a tier switch (swap sonnet to a new model on same provider)
             switch_body = json.dumps({
                 "tiers": {
@@ -562,7 +579,9 @@ def test_admin_switch_preserves_disable_retry_flag():
             })
             conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
             conn.request("POST", "/admin/api/switch", body=switch_body,
-                         headers={"Content-Type": "application/json", "Origin": f"http://localhost:{proxy_port}"})
+                         headers={"Content-Type": "application/json",
+                                  "Origin": f"http://localhost:{proxy_port}",
+                                  "X-Admin-Session": token})
             resp = conn.getresponse()
             switch_status = resp.status
             resp.read()
@@ -613,7 +632,8 @@ def test_admin_switch_preserves_disable_retry_flag():
             conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
             conn.request("POST", "/admin/api/reload", body="{}",
                          headers={"Content-Type": "application/json",
-                                  "Origin": f"http://localhost:{proxy_port}"})
+                                  "Origin": f"http://localhost:{proxy_port}",
+                                  "X-Admin-Session": token})
             resp = conn.getresponse()
             reload_status = resp.status
             resp.read()
@@ -680,6 +700,7 @@ def test_admin_switch_with_key_name():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         status, _ = _send_proxy_request(proxy_port, body=json.dumps({
             "model": "claude-sonnet-5", "messages": [{"role": "user", "content": "hi"}]}))
         if status != 200:
@@ -696,7 +717,8 @@ def test_admin_switch_with_key_name():
             "sonnet": {"provider": "mkp", "model": "claude-sonnet-5", "key": "CZ"},
             "opus": {"provider": "mkp", "model": "claude-opus-5", "key": "SW"},
         }}
-        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body)
+        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                                   session_token=token)
         if status != 200:
             fail("switch expected 200, got {}: {}".format(status, data))
             return
@@ -739,12 +761,14 @@ def test_admin_switch_unknown_key_rejected():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         switch_body = {"tiers": {
             "haiku": {"provider": "mkp", "model": "claude-haiku-4-5", "key": "SW"},
             "sonnet": {"provider": "mkp", "model": "claude-sonnet-5", "key": "NOPE"},
             "opus": {"provider": "mkp", "model": "claude-opus-5", "key": "SW"},
         }}
-        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body)
+        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                                   session_token=token)
         if status == 400 and "NOPE" in data and "sonnet" in data and "mkp" in data:
             pass_("unknown key rejected with 400 naming tier+provider+key")
         else:
@@ -779,13 +803,15 @@ def test_admin_switch_invalid_key_type_rejected():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         for bad in (False, 0, []):
             switch_body = {"tiers": {
                 "haiku": {"provider": "mkp", "model": "claude-haiku-4-5", "key": "SW"},
                 "sonnet": {"provider": "mkp", "model": "claude-sonnet-5", "key": bad},
                 "opus": {"provider": "mkp", "model": "claude-opus-5", "key": "SW"},
             }}
-            status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body)
+            status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                                       session_token=token)
             if status == 400:
                 pass_("non-string key {!r} rejected (400)".format(bad))
             else:
@@ -813,12 +839,14 @@ def test_admin_switch_missing_key_defaults():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         switch_body = {"tiers": {
             "haiku": {"provider": "mkp", "model": "claude-haiku-4-5"},
             "sonnet": {"provider": "mkp", "model": "claude-sonnet-5"},
             "opus": {"provider": "mkp", "model": "claude-opus-5"},
         }}
-        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body)
+        status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                                   session_token=token)
         if status != 200:
             fail("switch without key expected 200, got {}: {}".format(status, data))
             return
@@ -886,23 +914,26 @@ def test_admin_switch_validates_key_names():
         mock_servers["mkp"]["server"].server_close()
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-    def switch_tiers(tiers_cfg):
-        return _admin_post(proxy_port, "/admin/api/switch", {"tiers": tiers_cfg})
+    def switch_tiers(tiers_cfg, session_token):
+        return _admin_post(proxy_port, "/admin/api/switch", {"tiers": tiers_cfg},
+                           session_token=session_token)
 
     try:
+        _, token, _ = _admin_claim(proxy_port)
         bad_tiers = {
             "haiku": {"provider": "mkp", "model": "claude-haiku-4-5", "key": "SW"},
             "sonnet": {"provider": "mkp", "model": "claude-sonnet-5", "key": "NOPE"},
             "opus": {"provider": "mkp", "model": "claude-opus-5", "key": "SW"},
         }
-        status, data = switch_tiers(bad_tiers)
+        status, data = switch_tiers(bad_tiers, token)
         if status == 400 and "NOPE" in data:
             pass_("switch rejects an unknown key name (400)")
         else:
             fail("expected switch 400 for unknown key, got {} {!r}".format(status, data[:300]))
 
         # After a refused switch the config is untouched
-        status, data = _admin_post(proxy_port, "/admin/api/reload", {})
+        status, data = _admin_post(proxy_port, "/admin/api/reload", {},
+                                   session_token=token)
         if status == 200:
             pass_("reload succeeds with an untouched config after the refused switch")
         else:
@@ -914,7 +945,7 @@ def test_admin_switch_validates_key_names():
             "sonnet": {"provider": "mkp", "model": "claude-sonnet-5", "key": "CZ"},
             "opus": {"provider": "mkp", "model": "claude-opus-5", "key": "SW"},
         }
-        status, data = switch_tiers(fixed_tiers)
+        status, data = switch_tiers(fixed_tiers, token)
         if status == 200:
             pass_("switch succeeds with valid key names")
         else:
@@ -978,7 +1009,8 @@ def _switch_rejection_rows():
     ]
 
 
-def _assert_switch_rejected(proxy_port, baseline, label, switch_body, fragment):
+def _assert_switch_rejected(proxy_port, baseline, label, switch_body, fragment,
+                            session_token=None):
     """POST one switch body; assert the refusal, its message, and no change.
 
     THREE assertions, and the first one is load-bearing rather than decorative:
@@ -986,8 +1018,13 @@ def _assert_switch_rejected(proxy_port, baseline, label, switch_body, fragment):
     inside the name validator and abort the handler, and `_admin_post` reports a
     transport failure as status 0 — so a "not 200" assertion would pass on a
     hung socket. A status-0 failure here names that pre-change failure mode.
+
+    `session_token` rides the request as X-Admin-Session: every body refusal
+    now sits AFTER the session gate, so a tokenless probe answers 409
+    admin_session_retired instead of reaching the validation matrix.
     """
-    status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body)
+    status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                               session_token=session_token)
     if status == 0:
         fail("{}: no HTTP response at all ({}) — the handler aborted".format(
             label, data[:200]))
@@ -1040,6 +1077,7 @@ def test_admin_switch_input_rejections():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         status, body_bytes, _ = _admin_get(proxy_port, "/admin/api/config")
         if status != 200:
             fail("GET /admin/api/config expected 200, got {}".format(status))
@@ -1059,7 +1097,8 @@ def test_admin_switch_input_rejections():
         for label, bodies, fragment in rows:
             for switch_body in bodies:
                 _assert_switch_rejected(proxy_port, baseline, label,
-                                        switch_body, fragment)
+                                        switch_body, fragment,
+                                        session_token=token)
     finally:
         cleanup()
 
@@ -1090,11 +1129,13 @@ def test_admin_switch_extra_tier_persisted():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         ghost = {"provider": "p", "model": "claude-opus-5"}
         switch_tiers = {name: dict(cfg) for name, cfg in tiers.items()}
         switch_tiers["ghost-tier"] = dict(ghost)
         status, data = _admin_post(proxy_port, "/admin/api/switch",
-                                   {"tiers": switch_tiers})
+                                   {"tiers": switch_tiers},
+                                   session_token=token)
         if status != 200:
             fail("switch carrying a well-formed extra tier expected 200, got "
                  "{}: {}".format(status, data[:300]))

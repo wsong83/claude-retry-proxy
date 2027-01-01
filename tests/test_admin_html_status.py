@@ -333,6 +333,49 @@ def _status_stack_keyed_removal_checks(html):
         "`showStatus('pending', prefix + 'the config could not be re-read …')`) "
         "— a removal after the paint would leave the frozen line beneath a "
         "message that says the page is waiting on nothing")))
+
+    # Plan 2027-01-01-admin-single-active-page: retirePage() is the counted
+    # SECOND placement of `removeStatusKey('attach-wait')` (the attach branch
+    # above is the first) and removes the press family's 'swap-wait' keyed
+    # entry too — a retirement firing mid-swap clears the intervals, so
+    # without this the frozen wait line would sit beneath the warning forever.
+    checks.append((html.count(removal) == 2, (
+        "removeStatusKey('attach-wait') appears exactly TWICE page-wide — the "
+        "attach watcher's terminal branch and retirePage(); found {}".format(
+            html.count(removal)))))
+    retire = _status_fn(html, "function retirePage(")
+    checks.append((bool(retire) and "removeStatusKey('attach-wait')" in retire
+                   and "removeStatusKey('swap-wait')" in retire, (
+        "retirePage() removes BOTH orphaned keyed status entries "
+        "('attach-wait' and 'swap-wait') on first retirement")))
+
+    # The retirement warning must survive a success paint: the success branch's
+    # literal clear stays, and reassertRetireWarning() re-appends the warning
+    # after the success entry at all three success paints.
+    reassert = _status_fn(html, "function reassertRetireWarning(")
+    checks.append((bool(reassert) and "if (pageRetired)" in reassert
+                   and "showStatus('error', RETIRE_MESSAGE, true);" in reassert, (
+        "reassertRetireWarning() re-appends the retirement warning on a "
+        "retired page (after showStatus's success-clear emptied the stack)")))
+    for header, name, success_pat in (
+            ("async function saveConfig(", "saveConfig",
+             r"if\s*\(\s*resp\.ok\s*\)"),
+            ("async function reloadConfig(", "reloadConfig",
+             r"if\s*\(\s*resp\.ok\s*\)")):
+        body = _status_fn(html, header)
+        m = re.search(success_pat, body)
+        block = _js_braced_block(body, m.start()) if m else ""
+        checks.append((bool(block) and "reassertRetireWarning();" in block, (
+            "{}'s success paint re-appends the retirement warning after the "
+            "success line".format(name))))
+    attach_refresh = re.search(r"if\s*\(\s*refreshed\s*\)", attach)
+    attach_success = (_js_braced_block(attach, attach_refresh.start())
+                      if attach_refresh else "")
+    checks.append((bool(attach_success)
+                   and "reassertRetireWarning();" in attach_success, (
+        "the attach completion's success paint re-appends the retirement "
+        "warning after the success line")))
+
     return checks
 
 

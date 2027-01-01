@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 import psutil
 
+from .admin_session import ADMIN_SESSION_HEADER
 from .settings import SETTINGS, resolve_trace_file
 from .config import _load_config_for_validation, validate_config
 from .keys import load_keys_file, vendor_key_names
@@ -731,7 +732,13 @@ def cmd_status(args):
 
 
 def cmd_reload(args):
-    """Reload the provider catalog from models.json into the running proxy."""
+    """Reload the provider catalog from models.json into the running proxy.
+
+    Reloading claims an admin session first and carries its token as
+    X-Admin-Session on the reload POST — so it retires any open admin page
+    (the page recovers by reloading). A claim failure is reported distinctly
+    and exits 1 without attempting the reload.
+    """
     _trace("cmd_reload: entering")
 
     state = _read_state()
@@ -750,13 +757,56 @@ def cmd_reload(args):
         print("ERROR: Proxy not running (stale state)")
         return 1
 
+    import urllib.request
+    import urllib.error
+
+    # Reloading claims an admin session first: the server accepts config
+    # writes only from the active page-claim token, and a claim retires any
+    # earlier session (an open admin page). The ENTIRE claim exchange —
+    # open, read, decode, parse, shape validation — sits inside ONE total
+    # try: every failure mode (transport, non-200, malformed body, wrong
+    # shape) routes to the single claim-failure branch below, and the reload
+    # is never attempted tokenless. The handler catches Exception because
+    # JSONDecodeError, UnicodeDecodeError (a sibling) and RecursionError all
+    # live beneath it.
     try:
-        import urllib.request
-        import urllib.error
+        claim_req = urllib.request.Request(
+            "http://127.0.0.1:{}/admin/api/session".format(port),
+            method="POST",
+            headers={"Origin": "http://127.0.0.1:{}".format(port)})
+        with _LOCAL_OPENER.open(claim_req, timeout=10) as claim_resp:
+            claim_data = json.loads(claim_resp.read().decode("utf-8"))
+        if not isinstance(claim_data, dict):
+            raise ValueError("claim response is not an object")
+        session_token = claim_data.get("token")
+        session_generation = claim_data.get("generation")
+        # Header-safe token: non-empty ASCII printable with no whitespace
+        # (it is about to be passed to add_header, so a malformed 200 like
+        # "a\nb" must be a claim failure, never header injection).
+        if not (isinstance(session_token, str) and session_token
+                and session_token.isascii() and session_token.isprintable()
+                and not any(ch.isspace() for ch in session_token)):
+            raise ValueError("claim response carried an invalid token")
+        # bool is an int in Python: a malformed {"generation": true} must be
+        # a claim failure, not a claimed generation.
+        if not (isinstance(session_generation, int)
+                and not isinstance(session_generation, bool)):
+            raise ValueError("claim response carried an invalid generation")
+    except Exception:
+        print("ERROR: could not claim an admin session (transport failure, "
+              "non-200 response, or malformed reply) — reload not attempted. "
+              "A claim failure does not guarantee no claim landed: the "
+              "proxy may have processed a claim whose response was lost or "
+              "malformed, so an open admin page may have been retired as a "
+              "side effect; it recovers by reloading.")
+        return 1
+
+    try:
         req = urllib.request.Request(
             "http://127.0.0.1:{}/admin/api/reload".format(port),
             method="POST",
-            headers={"Origin": "http://127.0.0.1:{}".format(port)})
+            headers={"Origin": "http://127.0.0.1:{}".format(port),
+                     ADMIN_SESSION_HEADER: session_token})
         # The swap waits for live in-flight work and is unbounded by design
         # (only silent/straggler requests are evicted), so a client-side
         # timeout no longer corresponds to any server-side abort: the swap
@@ -832,6 +882,7 @@ def print_usage():
     print("  stop    Stop the proxy")
     print("  status  Show proxy status")
     print("  reload  Reload the provider catalog from models.json")
+    print("          (claims an admin session, retiring any open admin page; the page recovers by reloading)")
 
 
 def main():

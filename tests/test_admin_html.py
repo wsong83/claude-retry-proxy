@@ -52,6 +52,371 @@ def _js_function_body(text, header):
     return _js_braced_block(text, start)
 
 
+def _generation_piggyback_checks(block, label):
+    """Rows asserting one swap-status read site carries the generation piggyback.
+
+    The site contract (plan 2027-01-01-admin-single-active-page): the check is
+    gated on numeric guards on BOTH sides (`Number.isInteger(st.generation) &&
+    Number.isInteger(sessionGeneration)` — a JSON `1e999` parses to Infinity and
+    would pass a bare typeof), compares `st.generation !== sessionGeneration`,
+    and its block calls `retirePage();` then `return;`. The return is part of
+    the contract: a tick that fell through would repaint a pending line, stack
+    over the retirement warning, or arm a watcher on a retired page.
+    """
+    pat = re.compile(
+        r"if\s*\(\s*Number\.isInteger\(\s*st\.generation\s*\)\s*&&\s*"
+        r"Number\.isInteger\(\s*sessionGeneration\s*\)\s*&&\s*"
+        r"st\.generation\s*!==\s*sessionGeneration\s*\)\s*\{([^}]*)\}")
+    match = pat.search(block)
+    if not match:
+        return [(False, (
+            "{}: no generation-piggyback branch — expected `if "
+            "(Number.isInteger(st.generation) && "
+            "Number.isInteger(sessionGeneration) && st.generation !== "
+            "sessionGeneration) {{ retirePage(); return; }}`".format(label)))]
+    branch = match.group(1)
+    retire_at = branch.find("retirePage();")
+    return_at = branch.find("return;")
+    return [
+        (retire_at != -1, (
+            "{}: generation-piggyback branch calls retirePage()".format(label))),
+        (retire_at != -1 and return_at != -1 and retire_at < return_at, (
+            "{}: generation-piggyback branch returns AFTER retirePage()".format(
+                label))),
+    ]
+
+
+# The two relayed-order pageRetired folds (plan 2027-01-01-admin-single-active-
+# page, Step 10 fold / Step 11 pins). Both landed in the file's braced
+# convention — `if (pageRetired) {` + `return;` — as the FIRST statement of
+# their enclosing block: caveat 1 (review-reload-stale-arm-ungated) at the head
+# of reloadConfig's `config_reload_stale` branch, caveat 2
+# (review-attach-watcher-keyed-entry) at the head of noteAttachPollFailure —
+# chokepoint shape (i), valid because its only callers are the attach watcher's
+# `!resp.ok` and `catch` arms.
+_PAGE_RETIRED_FOLD_GUARD = (
+    r"if\s*\(\s*pageRetired\s*\)\s*\{\s*return\s*;\s*\}")
+
+
+def _blank_js_line_comments(text):
+    """Blank `//` line comments in place, preserving length and offsets.
+
+    Length-preserving so an offset read from the blanked view indexes the
+    original text — the pre-fold reconstruction splices at those offsets. Only
+    used on regions whose string literals carry no `//` (the fold regions).
+    """
+    return re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), text)
+
+
+def _head_page_retired_guard(braced_body):
+    """A braced JS body's leading `if (pageRetired) { return; }` guard.
+
+    Returns (guard_offset, guard_text) when the body's FIRST statement
+    (comment lines ignored) is the braced guard, else (-1, ''). `braced_body`
+    begins with its own `{`; the offset indexes the original text.
+    """
+    blanked = _blank_js_line_comments(braced_body)
+    m = re.match(r"\{\s*(?P<guard>" + _PAGE_RETIRED_FOLD_GUARD + r")", blanked)
+    if not m:
+        return -1, ""
+    return m.start("guard"), braced_body[m.start("guard"):m.end("guard")]
+
+
+def _page_retired_fold_checks(html):
+    """Rows for the two relayed-order pageRetired folds (plan 2027-01-01).
+
+    (a) caveat 1 (review-reload-stale-arm-ungated): reloadConfig's
+        `config_reload_stale` branch carries the braced guard as its FIRST
+        statement, ahead of the tier re-read and every showStatus paint — a
+        retirement landing mid-press can no longer let the stale-handling line
+        stack above the takeover warning.
+    (b) caveat 2 (review-attach-watcher-keyed-entry), chokepoint shape (i):
+        noteAttachPollFailure's FIRST statement is the same braced guard,
+        ahead of `attachPollFailures += 1` and the keyed paint — an in-flight
+        attach tick whose fetch settles after retirement can no longer
+        re-create the keyed 'attach-wait' entry the retirement just cleared.
+
+    Returns [(ok, message), ...]. Kept separate from the test function so the
+    same rows run on the served page (green) and on the reconstructed pre-fold
+    page (RED) — the module's mutation-proof discipline, scaled to this fold.
+    """
+    checks = []
+    reload_body = _js_function_body(html, "async function reloadConfig(")
+    stale_match = (re.search(r"code\s*===\s*['\"]config_reload_stale['\"]",
+                             reload_body)
+                   if reload_body else None)
+    stale_branch = (_js_braced_block(reload_body, stale_match.start())
+                    if stale_match else "")
+    if not stale_branch:
+        checks.append((False, (
+            "caveat 1: reloadConfig's config_reload_stale branch could not be "
+            "read from the served page")))
+    else:
+        guard_at, guard = _head_page_retired_guard(stale_branch)
+        checks.append((guard_at != -1, (
+            "caveat 1: reloadConfig's config_reload_stale branch opens with "
+            "the braced `if (pageRetired) {{ return; }}` guard as its FIRST "
+            "statement (guard_at={}) — a retirement landing mid-press would "
+            "otherwise let the stale-handling line stack above the takeover "
+            "warning".format(guard_at))))
+        guard_end = guard_at + len(guard) if guard_at != -1 else -1
+        paints = [m.start() for m in re.finditer(
+            r"refreshTiersFromServer\(|showStatus\(", stale_branch)]
+        checks.append((guard_at != -1 and bool(paints)
+                       and all(at > guard_end for at in paints), (
+            "caveat 1: the branch guard precedes the tier re-read and every "
+            "showStatus paint in the branch (guard_end={}, first paint={})"
+            .format(guard_end, paints[0] if paints else None))))
+    note_body = _js_function_body(html, "function noteAttachPollFailure(")
+    if not note_body:
+        checks.append((False, (
+            "caveat 2: noteAttachPollFailure could not be read from the served "
+            "page")))
+    else:
+        guard_at, guard = _head_page_retired_guard(note_body)
+        checks.append((guard_at != -1, (
+            "caveat 2: noteAttachPollFailure opens with the braced "
+            "`if (pageRetired) {{ return; }}` guard as its FIRST statement "
+            "(chokepoint shape (i), guard_at={}) — an in-flight attach tick "
+            "settling after retirement would otherwise re-create the keyed "
+            "'attach-wait' entry the retirement just cleared".format(
+                guard_at))))
+        guard_end = guard_at + len(guard) if guard_at != -1 else -1
+        marks = [m.start() for m in re.finditer(
+            r"attachPollFailures\s*\+=\s*1|showStatus\(", note_body)]
+        checks.append((guard_at != -1 and bool(marks)
+                       and all(at > guard_end for at in marks), (
+            "caveat 2: the head guard precedes the failure counter bump and "
+            "every showStatus paint in noteAttachPollFailure (guard_end={}, "
+            "first mark={})".format(guard_end,
+                                    marks[0] if marks else None))))
+    return checks
+
+
+def _reconstruct_pre_fold_html(html):
+    """Splice the two folded pageRetired guards out of the served page.
+
+    Rebuilds the pre-fold shape the fold pins must go RED against: the current
+    branch/arm bodies minus the two inserted statements. Returns
+    (pre_fold_html, removed_a, removed_b); a guard that cannot be located
+    leaves the page untouched for that fold and its removed flag False.
+    """
+    out = html
+    removed_a = False
+    removed_b = False
+    reload_body = _js_function_body(out, "async function reloadConfig(")
+    if reload_body:
+        stale_match = re.search(
+            r"code\s*===\s*['\"]config_reload_stale['\"]", reload_body)
+        if stale_match:
+            stale_branch = _js_braced_block(reload_body, stale_match.start())
+            off, guard = _head_page_retired_guard(stale_branch)
+            if off != -1:
+                abs_at = (out.find(reload_body)
+                          + reload_body.find(stale_branch, stale_match.start())
+                          + off)
+                out = out[:abs_at] + out[abs_at + len(guard):]
+                removed_a = True
+    note_body = _js_function_body(out, "function noteAttachPollFailure(")
+    if note_body:
+        off, guard = _head_page_retired_guard(note_body)
+        if off != -1:
+            abs_at = out.find(note_body) + off
+            out = out[:abs_at] + out[abs_at + len(guard):]
+            removed_b = True
+    return out, removed_a, removed_b
+
+
+def _admin_session_page_checks(html):
+    """Rows for the admin-session page state machine (plan 2027-01-01).
+
+    Source-shape only (the page has no JS harness — see the module's other
+    notes): the claim-on-load contract, the two press entry guards, the
+    code-keyed 409 retirement routing, the pageRetired guards on every
+    hand-off/unlock path, the retire warning surviving success paints, and the
+    static disabled-button markup.
+    """
+    checks = []
+
+    def add(ok, msg):
+        checks.append((bool(ok), msg))
+
+    # Both static buttons are disabled by markup until the claim enables them.
+    for button_id in ("apply-btn", "reload-btn"):
+        add(re.search(r'<button[^>]*id="{}"[^>]*\bdisabled\b'.format(button_id),
+                      html),
+            "static {} markup carries the disabled attribute (pre-claim "
+            "markup-level inertness)".format(button_id))
+
+    # The warning wording names reload as the only recovery.
+    msg_match = re.search(r"const\s+RETIRE_MESSAGE\s*=\s*'([^']*)'", html)
+    if msg_match:
+        msg = msg_match.group(1)
+        add("Another admin session has taken over this page" in msg
+            and "Reload this page to take control" in msg,
+            "RETIRE_MESSAGE carries the pinned takeover wording naming reload "
+            "as the only recovery")
+    else:
+        add(False, "no `const RETIRE_MESSAGE = '...'` literal")
+
+    # retirePage(): idempotent, clears both intervals, greys out, sticky
+    # warning, no take-over/re-claim call.
+    retire = _js_function_body(html, "function retirePage(")
+    if not retire:
+        add(False, "retirePage() is not defined")
+    else:
+        guard_at = retire.find("if (pageRetired)")
+        set_at = retire.find("pageRetired = true;")
+        add(guard_at != -1 and set_at != -1 and guard_at < set_at,
+            "retirePage() is idempotent: an early `if (pageRetired)` return "
+            "precedes `pageRetired = true;`")
+        clears = ("clearInterval(swapPollHandle);" in retire
+                  and "swapPollHandle = null;" in retire
+                  and "clearInterval(attachPollHandle);" in retire
+                  and "attachPollHandle = null;" in retire)
+        add(clears,
+            "retirePage() clears BOTH poll interval handles and nulls them — "
+            "the attach watcher's completion branch can then never unlock")
+        add("setSwapControlsDisabled(true);" in retire,
+            "retirePage() greys the whole switch surface out")
+        add("showStatus('error', RETIRE_MESSAGE, true);" in retire,
+            "retirePage() paints the sticky retirement warning")
+        add("claimSession(" not in retire and "fetch(" not in retire,
+            "retirePage() has no take-over button, no re-claim call and no "
+            "fetch — reloading the page is the only recovery")
+    add(html.count("claimSession(") == 2,
+        "claimSession is defined once and invoked once on page load (found {} "
+        "occurrences) — no re-claim path exists".format(
+            html.count("claimSession(")))
+
+    # The retirement warning survives a success paint: reassertRetireWarning is
+    # defined and called after the three success paints (both presses + attach
+    # completion), and the pinned success-clear literal is untouched.
+    reassert = _js_function_body(html, "function reassertRetireWarning(")
+    add(reassert and "if (pageRetired)" in reassert
+        and "showStatus('error', RETIRE_MESSAGE, true);" in reassert,
+        "reassertRetireWarning() re-appends RETIRE_MESSAGE on a retired page")
+    add(html.count("reassertRetireWarning();") == 3,
+        "reassertRetireWarning() is invoked after all three success paints "
+        "(both presses + attach completion); found {} call site(s)".format(
+            html.count("reassertRetireWarning();")))
+    show = _js_function_body(html, "function showStatus(")
+    success_block_at = show.find("type === 'success'")
+    success_block = (_js_braced_block(show, success_block_at)
+                     if success_block_at != -1 else "")
+    add("statusEntries = []" in success_block,
+        "showStatus's success-clear literal `statusEntries = []` is untouched "
+        "— the retirement warning is re-appended after it rather than "
+        "weakening the clear")
+
+    # Entry guards require a successful claim in BOTH press functions.
+    for fn, path in (("saveConfig", "/admin/api/switch"),
+                     ("reloadConfig", "/admin/api/reload")):
+        body = _js_function_body(html, "async function {}(".format(fn))
+        if not body:
+            add(False, "{} could not be read from the served page".format(fn))
+            continue
+        token_guard = "typeof sessionToken === 'string' && sessionToken"
+        gen_guard = "typeof sessionGeneration === 'number'"
+        guard_at = body.find(token_guard)
+        fetch_at = body.find(path)
+        add(guard_at != -1 and gen_guard in body
+            and fetch_at != -1 and guard_at < fetch_at,
+            "{}() entry guard requires a SUCCESSFUL claim (sessionToken + "
+            "sessionGeneration typed) before its fetch — a claim-less or "
+            "pending page is inert".format(fn))
+        # The config_swap_in_progress hand-off is gated on !pageRetired.
+        hop = re.search(r"code\s*===\s*['\"]config_swap_in_progress['\"]", body)
+        hop_block = _js_braced_block(body, hop.start()) if hop else ""
+        attach_at = hop_block.find("attachToInFlightSwap(")
+        gate_at = hop_block.find("if (!pageRetired)")
+        add(bool(hop_block) and gate_at != -1 and attach_at != -1
+            and gate_at < attach_at,
+            "{}()'s config_swap_in_progress hand-off is gated on !pageRetired "
+            "(a retired page never re-arms the watcher)".format(fn))
+        # The authoritative 409 is routed by error.code, never status-only.
+        retired = re.search(r"code\s*===\s*['\"]admin_session_retired['\"]", body)
+        retired_block = _js_braced_block(body, retired.start()) if retired else ""
+        add(bool(retired_block) and "retirePage();" in retired_block,
+            "{}()'s admin_session_retired arm is code-keyed and routes to "
+            "retirePage()".format(fn))
+    add("status === 409" not in html and "status == 409" not in html,
+        "no status-only 409 check anywhere — retirement is keyed on error.code, "
+        "never on resp.status")
+
+    # attachToInFlightSwap() entry guard.
+    attach = _js_function_body(html, "function attachToInFlightSwap(")
+    add(bool(attach) and re.match(
+        r"\s*\{\s*if\s*\(\s*pageRetired\s*\)\s*\{\s*return;\s*\}",
+        attach) is not None,
+        "attachToInFlightSwap() carries `if (pageRetired) { return; }` at its "
+        "top — a retired page never arms a zombie 1 Hz watcher")
+
+    # claimSession(): validated claim, failure leaves the page inert.
+    claim = _js_function_body(html, "async function claimSession(")
+    if not claim:
+        add(False, "claimSession() is not defined")
+    else:
+        add("fetch('/admin/api/session'" in claim,
+            "claimSession() POSTs /admin/api/session")
+        add("typeof data.token !== 'string'" in claim and "!data.token" in claim
+            and "Number.isInteger(data.generation)" in claim,
+            "claimSession() validates the response: token non-empty string + "
+            "generation an integer (Number.isInteger)")
+        add("sessionToken = data.token;" in claim
+            and "sessionGeneration = data.generation;" in claim,
+            "claimSession() sets both page-level session values only after "
+            "validation")
+        catch_at = claim.find("catch (e)")
+        catch_block = _js_braced_block(claim, catch_at) if catch_at != -1 else ""
+        add(bool(catch_block)
+            and "could not claim an admin session — reload the page" in catch_block
+            and "setSwapControlsDisabled(true);" in catch_block
+            and "return;" in catch_block
+            and "loadConfig();" not in catch_block,
+            "claim failure paints the sticky error, locks the switch surface, "
+            "and returns WITHOUT calling loadConfig() (tier row never renders)")
+        load_at = claim.find("loadConfig();")
+        assign_at = claim.find("sessionGeneration = data.generation;")
+        add(load_at != -1 and assign_at != -1 and load_at > assign_at
+            and "setSwapControlsDisabled(false);" in claim,
+            "the claim success path (after the catch/finally) unlocks and only "
+            "then calls loadConfig()")
+    add(html.count("loadConfig();") == 1,
+        "loadConfig() has exactly one call site (inside claimSession's success "
+        "path); found {}".format(html.count("loadConfig();")))
+    add(re.search(r"claimSession\(\);\s*</script>", html) is not None,
+        "the page-load tail invokes claimSession(), not loadConfig()")
+
+    # Session state naming: both null-initialised, never rendered anywhere.
+    add("let sessionToken = null;" in html
+        and "let sessionGeneration = null;" in html
+        and "let pageRetired = false;" in html,
+        "sessionToken/sessionGeneration are null-initialised; pageRetired "
+        "starts false")
+    add(re.search(r"showStatus\([^;]*\b(?:sessionToken|sessionGeneration)\b",
+                  html) is None
+        and re.search(r"console\.[a-z]+\([^;]*\b(?:sessionToken|sessionGeneration)\b",
+                      html) is None,
+        "sessionToken/sessionGeneration never reach a status line or console "
+        "output")
+
+    # checkInFlightSwapOnLoad's post-render re-assert also re-locks a retired
+    # page (renderTiers rebuilt the nine selects as fresh enabled nodes).
+    load_body = _js_function_body(
+        html, "async function checkInFlightSwapOnLoad(")
+    reread_at = load_body.find("const refreshed = await refreshTiersFromServer();")
+    if reread_at != -1:
+        add(re.search(
+            r"if\s*\(\s*pageRetired\s*\)\s*\{\s*setSwapControlsDisabled"
+            r"\(true\);\s*\}", load_body[reread_at:]) is not None,
+            "checkInFlightSwapOnLoad's post-render re-assert re-locks a retired "
+            "page")
+    else:
+        add(False, "checkInFlightSwapOnLoad re-read marker not found")
+    return checks
+
+
 # The three swap-status poll callbacks, each identified by the function that
 # encloses it, with the done-guard it must carry. Asserted BY BLOCK IDENTITY
 # rather than by scanning a candidate set: a candidate scan passes a mutant
@@ -125,6 +490,18 @@ def test_admin_html_poll_guard_after_await():
             fail("expected 3 poll callbacks (saveConfig, reloadConfig, the "
                  "attach watcher), found {}".format(len(blocks)))
             return
+        # The session-retirement feature adds NO new interval and NO new
+        # swap-status fetch: three intervals and four read sites, as before.
+        if html.count("setInterval(") != 3:
+            fail("expected exactly 3 setInterval call sites, found {}".format(
+                html.count("setInterval(")))
+            return
+        if html.count("/admin/api/swap-status") != 4:
+            fail("expected exactly 4 /admin/api/swap-status read sites, found "
+                 "{}".format(html.count("/admin/api/swap-status")))
+            return
+        pass_("3 poll intervals and 4 swap-status read sites (no new fetch or "
+              "interval)")
 
         # Identify each block by the function enclosing it: the guard a block
         # must carry is only meaningful once the block is known.
@@ -187,6 +564,21 @@ def test_admin_html_poll_guard_after_await():
                 return
             pass_("{}: top-of-callback guard + post-await {!r} re-check before "
                   "the repaint".format(kind, guard))
+            # The generation piggyback (plan 2027-01-01-admin-single-active-
+            # page) sits in the same post-parse tail, on ALL three poll blocks.
+            for ok, msg in _generation_piggyback_checks(block, kind):
+                if ok:
+                    pass_(msg)
+                else:
+                    fail(msg)
+            pig_tail_at = tail.find("st.generation !== sessionGeneration")
+            if pig_tail_at == -1 or (repaint_pos != -1
+                                     and pig_tail_at > repaint_pos):
+                fail("{}: the generation piggyback is missing from the "
+                     "post-parse tail or sits after the repaint".format(kind))
+                return
+            pass_("{}: generation piggyback sits after the parse and before "
+                  "the repaint".format(kind))
     finally:
         cleanup()
 
@@ -781,6 +1173,103 @@ def test_admin_html_pending_status_styled():
         else:
             pass_("(r) the load path re-asserts the lock after its re-read "
                   "await while a press or an attach is in play")
+
+        # (s) The admin single-active-page session state machine (plan
+        # 2027-01-01-admin-single-active-page): claim-on-load, press entry
+        # guards, code-keyed retirement routing, grey-out, retire-warning
+        # survival across success paints, hand-off guards, and the static
+        # disabled buttons. Source-shape only, like (a)-(r).
+        for ok, msg in _admin_session_page_checks(html):
+            if ok:
+                pass_(msg)
+            else:
+                fail(msg)
+
+        # (t) The FOURTH swap-status read site — checkInFlightSwapOnLoad —
+        # carries the generation piggyback after its parse and before its
+        # st.swapping branch (the other three are pinned in
+        # test_admin_html_poll_guard_after_await).
+        for ok, msg in _generation_piggyback_checks(
+                load_body, "checkInFlightSwapOnLoad"):
+            if ok:
+                pass_(msg)
+            else:
+                fail(msg)
+        pig_at = load_body.find("st.generation !== sessionGeneration")
+        swap_at = load_body.find("if (st.swapping)")
+        if pig_at == -1 or swap_at == -1 or pig_at > swap_at:
+            fail("(t) checkInFlightSwapOnLoad's generation piggyback is "
+                 "missing or sits after the st.swapping branch (pig_at={}, "
+                 "branch_at={})".format(pig_at, swap_at))
+        else:
+            pass_("(t) checkInFlightSwapOnLoad's generation piggyback precedes "
+                  "the st.swapping branch")
+    finally:
+        cleanup()
+
+
+def test_admin_html_page_retired_fold_guards():
+    """The two relayed-order pageRetired folds are pinned, with proof of teeth.
+
+    Owner order (relayed 2027-01-01, recorded in the plan's History): fold
+    caveats 1 and 2 from the Phase 6 review and add corresponding pins.
+    Caveat 1 (review-reload-stale-arm-ungated): reloadConfig's
+    `config_reload_stale` branch — the one non-success arm not gated on
+    pageRetired — opens with `if (pageRetired) { return; }`. Caveat 2
+    (review-attach-watcher-keyed-entry): noteAttachPollFailure carries the same
+    guard at its top — chokepoint shape (i), valid because its only callers are
+    the attach watcher's `!resp.ok` and `catch` arms.
+
+    WHAT THIS PINS, AND WHAT IT DOES NOT: the served page's SOURCE SHAPE —
+    both folds in the file's braced convention, each as the FIRST statement of
+    its enclosing block (comment lines ignored) and ahead of the paints the
+    retirement warning must outlive, extracted with the module's brace-balanced
+    walkers. It does not execute the JavaScript; the page has no harness.
+    RED-CAPABILITY: the same rows are run against the pre-fold page
+    reconstructed by splicing the two inserted guards out of the served HTML;
+    every pin must be GREEN on the served page and RED on the reconstruction —
+    an assertion whose failing branch cannot be reached is not a test.
+    """
+    print("\n--- Test: Admin HTML Page-Retired Fold Guards ---")
+    port = find_free_port()
+    tiers = _mode_tiers("p")
+    vendors = {"p": {"url": "http://127.0.0.1:{}".format(port), "key": "K"}}
+    proxy_port, proc, mock_servers, temp_dir, cleanup = _start_admin_proxy(
+        tiers, vendors)
+    if proc is None:
+        fail("Failed to set up test")
+        return
+    try:
+        status, body, _ = _admin_get(proxy_port, "/admin/")
+        if status != 200:
+            fail("expected 200 for /admin/, got {}".format(status))
+            return
+        html = body.decode("utf-8", errors="replace")
+        served_rows = _page_retired_fold_checks(html)
+        if len(served_rows) != 4:
+            fail("expected 4 fold-pin rows (2 per fold), got {}".format(
+                len(served_rows)))
+            return
+        for ok, msg in served_rows:
+            if ok:
+                pass_(msg)
+            else:
+                fail(msg)
+        pre_fold, removed_a, removed_b = _reconstruct_pre_fold_html(html)
+        if not (removed_a and removed_b):
+            fail("pre-fold reconstruction could not locate both folded guards "
+                 "(caveat 1={}, caveat 2={})".format(removed_a, removed_b))
+            return
+        pre_rows = _page_retired_fold_checks(pre_fold)
+        still_green = [msg for ok, msg in pre_rows if ok]
+        if not pre_rows or still_green:
+            fail("red-capability: the fold pins are not all RED on the "
+                 "reconstructed pre-fold page ({} row(s) still green): {}"
+                 .format(len(still_green), still_green))
+        else:
+            pass_("red-capability: all {} fold-pin rows are RED on the "
+                  "reconstructed pre-fold page (both inserted guards spliced "
+                  "out)".format(len(pre_rows)))
     finally:
         cleanup()
 
@@ -1131,6 +1620,8 @@ ALL_TESTS = [
      test_admin_html_poll_guard_after_await),
     ("admin-html-pending-status-styled",
      test_admin_html_pending_status_styled),
+    ("admin-html-page-retired-fold-guards",
+     test_admin_html_page_retired_fold_guards),
     ("admin-html-apply-requires-rendered-row",
      test_admin_html_apply_requires_rendered_row),
     ("admin-html-apply-requires-key-list",

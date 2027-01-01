@@ -7,6 +7,7 @@ import os
 import shutil
 
 from _harness import (
+    _admin_claim,
     _admin_post,
     _mode_tiers,
     _trace_events_named,
@@ -1210,6 +1211,10 @@ def test_reasoning_switch_params_carried_across_admin():
     tiers = _mode_tiers()
     models_path = os.path.join(temp_dir, "models.json")
     try:
+        # Claim ONE session for this proxy and share the token across all
+        # three presses (a second claim would retire this one).
+        _, token, _ = _admin_claim(proxy_port)
+
         def one_complaint_episode(model, label):
             """One gate-true complaint on a key with no credit yet: with
             saturation_on_switch 1 it must switch on that single complaint."""
@@ -1231,7 +1236,7 @@ def test_reasoning_switch_params_carried_across_admin():
 
         # /admin/api/switch carries the knob into its in-memory rebuild.
         status, data = _admin_post(proxy_port, "/admin/api/switch",
-                                   {"tiers": tiers})
+                                   {"tiers": tiers}, session_token=token)
         if status != 200:
             fail("admin switch failed: %s %s" % (status, data))
             return
@@ -1242,7 +1247,8 @@ def test_reasoning_switch_params_carried_across_admin():
               "complaint)")
 
         # /admin/api/reload carries it from the reloaded models.json.
-        status, data = _admin_post(proxy_port, "/admin/api/reload", {})
+        status, data = _admin_post(proxy_port, "/admin/api/reload", {},
+                                   session_token=token)
         if status != 200:
             fail("admin reload failed: %s %s" % (status, data))
             return
@@ -1260,7 +1266,8 @@ def test_reasoning_switch_params_carried_across_admin():
             doc["reasoning_field_switch"] = ["not", "an", "object"]
             with open(models_path, "w", encoding="utf-8") as f:
                 json.dump(doc, f)
-            status, data = _admin_post(proxy_port, "/admin/api/reload", {})
+            status, data = _admin_post(proxy_port, "/admin/api/reload", {},
+                                       session_token=token)
             if status != 400 or "reasoning_field_switch" not in data:
                 fail("a structurally invalid reasoning_field_switch was not "
                      "refused 400: %s %s" % (status, data))

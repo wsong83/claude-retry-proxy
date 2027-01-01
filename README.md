@@ -76,7 +76,7 @@ Check state at any time:
 
 ```bash
 claude-retry-proxy status     # running/stopped + tier mapping
-claude-retry-proxy reload     # refresh the provider catalog from models.json
+claude-retry-proxy reload     # claim an admin session, then refresh the provider catalog from models.json (retires any open admin page)
 ```
 
 `stop` asks the proxy to shut down, waits up to 5 seconds, then force-kills it
@@ -141,7 +141,7 @@ Commands:
   start   Start the proxy (passphrase prompt + config validation + launch server)
   stop    Stop the proxy
   status  Show proxy status + current tier mapping
-  reload  Refresh the provider catalog from models.json (tier mapping untouched)
+  reload  Claim an admin session, then refresh the provider catalog from models.json (tier mapping untouched; retires any open admin page)
 ```
 
 ### `start` options
@@ -472,6 +472,19 @@ A browser-based admin panel for hot-switching tier mappings. Changes are
 written to `config.json` and take effect immediately. The admin page is
 localhost-only with CSRF protection (Origin header validation).
 
+**One active page at a time.** On load the page claims a session from
+`POST /admin/api/session` and sends that token (`X-Admin-Session`) with every
+write. A newer claim — a second browser tab, or a `claude-retry-proxy reload` —
+retires every earlier token: the retired page greys both buttons and all tier
+selects out at its next status read (or at its next press, refused
+`409 admin_session_retired`) and shows a sticky warning; **reloading the page
+is the only way back** — there is no take-over button. The token is page
+identity, not authentication: the surface stays localhost-only and
+Origin-checked, a closed page's token simply stays active until the next
+claim, and the claims counter (`generation`, visible on
+`/admin/api/swap-status`) resets when the proxy restarts — a page left open
+across a restart retires at its next status read and recovers the same way.
+
 Each tier row has **Provider**, **Model**, and **Key** columns. The Key
 dropdown lists that provider's key names (never the key material); for a
 single-key provider it shows `default` and appears fixed, disabled, and
@@ -516,6 +529,15 @@ standard tiers, and pressing Apply sends exactly those, so an extra tier configu
 hand in `config.json` is removed by that press. Keep extras in `config.json` and press
 Reload Providers, or script the API, which honours whatever tier map it is given.
 
+**Scripted writes are two-step.** `POST /admin/api/switch` and
+`POST /admin/api/reload` require the active session token: claim first with
+`POST /admin/api/session` (Origin header as always, no body), then send the
+returned token as `X-Admin-Session` on the write. A missing, foreign, or
+retired token is refused `409 admin_session_retired` in the Anthropic error
+envelope — fail-closed, including on a freshly started proxy before any claim.
+Claiming retires whatever page or token was active before, so a script claim
+sends any open admin page to its grey-out screen; reads (`GET`) need no token.
+
 **What Apply and Reload wait for.** A change pauses new requests briefly and then
 lets the requests already in flight finish — a long generation is waited out, not
 killed, so the page can spin for minutes on a heavy turn. What it will *not* wait
@@ -554,8 +576,11 @@ a **successful** re-read; if that re-read fails it says so and stays locked. The
 gate covers a page that loads with no swap running: the drain may have finished
 between that page's two reads, so its one-shot check re-reads the row too, and if that
 re-read fails the controls stay locked and the line says the tier list could not be
-re-read — a possibly pre-swap row must never be left pressable, because
-`/admin/api/switch` carries no staleness guard of its own.
+re-read — a possibly pre-swap row must never be left pressable, and since the
+single-active-page session the server enforces that invariant too: a write
+from any page whose token is no longer active is refused `409
+admin_session_retired` before any swap or disk write, so a stale baseline
+cannot revert a completed swap even if the page's own lockout were bypassed.
 
 > **Restart the proxy after upgrading.** The running server serves `admin.html`
 > from a process-lifetime in-memory cache, so a new page is not picked up until
@@ -572,7 +597,7 @@ re-read — a possibly pre-swap row must never be left pressable, because
 | `PROXY_MAX_BODY_SIZE` | `33554432` | 1024–100 MiB | Request body size cap (bytes); larger → 413. Also bounds the upstream error-body drain on retry exhaustion and the compat 400-complaint matchers. |
 | `PROXY_MAX_RESPONSE_SIZE` | `104857600` | 1024–1 GiB | Streaming response size cap (bytes); larger → truncated with a warning trace event. |
 | `PROXY_SWAP_SILENCE_TIMEOUT` | `30` | 1–300 | Per-request silence budget (seconds) for the config-swap drain: how long the drain waits with no upstream byte from *any* in-flight request before declaring the remainder silent and evicting it retryably (`config_swap_restart`). Read at startup. |
-| `PROXY_READ_TIMEOUT` | `120` | 10–600 | Upstream stall timeout, seconds — applied uniformly on the httpx2 upstream client (connect, headers, and each inter-byte gap). Also bounds the inbound request-body read (main path and admin switch): armed around the read only — a per-read-gap bound, never a total deadline — and a peer that stalls with a declared but undelivered body gets `408 inbound_body_timeout`. It also bounds the request-line/header read before it: `ProxyHandler.setup` wraps the inbound rfile (`arm_inbound_reads`) so request line, headers, and declared body all carry the same per-read-gap bound — one request per connection (the proxy is HTTP/1.0; there is no idle keep-alive read). A header-phase timeout emits an `inbound_header_timeout` trace event and the connection closes without an HTTP answer. Slow-drip clients (one byte per gap) and concurrent stalled connections stay uncapped; the response-write direction is deliberately unarmed (a client that stops reading a large response still pins its writer). A streamed response silent longer than this ends at its next read boundary. Read at startup. |
+| `PROXY_READ_TIMEOUT` | `120` | 10–600 | Upstream stall timeout, seconds — applied uniformly on the httpx2 upstream client (connect, headers, and each inter-byte gap). Also bounds the inbound request-body read (main path, admin switch, and the admin session endpoint's read-and-discarded body): armed around the read only — a per-read-gap bound, never a total deadline — and a peer that stalls with a declared but undelivered body gets `408 inbound_body_timeout`. It also bounds the request-line/header read before it: `ProxyHandler.setup` wraps the inbound rfile (`arm_inbound_reads`) so request line, headers, and declared body all carry the same per-read-gap bound — one request per connection (the proxy is HTTP/1.0; there is no idle keep-alive read). A header-phase timeout emits an `inbound_header_timeout` trace event and the connection closes without an HTTP answer. Slow-drip clients (one byte per gap) and concurrent stalled connections stay uncapped; the response-write direction is deliberately unarmed (a client that stops reading a large response still pins its writer). A streamed response silent longer than this ends at its next read boundary. Read at startup. |
 | `PROXY_LOG_ALL` | unset | `1` to enable | Log full request bodies; response bodies on error paths only (streamed 2xx bodies are not captured) |
 | `PROXY_TRACE_FILE` | `~/.claude/logs/proxy-trace.jsonl` | path | Trace log location |
 | `PROXY_KEYS_PATH` | `~/.claude/keys-index.json` | path | Keys file location (encrypted or plain JSON) |
@@ -703,7 +728,10 @@ icacls "$env:USERPROFILE\.claude\logs" /inheritance:r /grant:r "$env:USERNAME:(O
   rather than forwards, is returned in the standard Anthropic envelope
   (`{"type":"error","error":{"type","code","message"},"request_id"}`), so a
   client that already handles Anthropic errors needs no special case for the
-  proxy's own failures. The admin surface is deliberately excluded.
+  proxy's own failures. The admin surface's non-press rejections (403 CSRF,
+  413 oversize, 408 stalled body, 400 nesting) keep their flat shapes; its
+  three press-path 409s (`config_swap_in_progress`, `config_reload_stale`,
+  `admin_session_retired`) are envelope-carried.
 - **Graceful disconnect handling** — client disconnects mid-response are
   logged as `client_disconnect` trace events; no tracebacks.
 - **Trace pruning** — `start` removes entries older than 5 days from the

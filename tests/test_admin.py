@@ -3,6 +3,7 @@
 Part of the claude-retry-proxy suite; runnable standalone.
 """
 from _harness import (
+    _admin_claim,
     _admin_get,
     _admin_post,
     _create_test_config,
@@ -255,9 +256,13 @@ def test_admin_api_csrf_ipv6_loopback_accepted():
                 "opus": {"provider": "p", "model": "claude-opus-5"},
             }
         }
+        # A switch write needs the active session token as well as the Origin:
+        # Origin still precedes the session gate, and the IPv6 loopback Origin
+        # must pass it.
+        _, token, _ = _admin_claim(proxy_port)
         origin = "http://[::1]:{}".format(proxy_port)
         status, data = _admin_post(proxy_port, "/admin/api/switch", switch_body,
-                                   origin=origin)
+                                   origin=origin, session_token=token)
         if status == 200:
             pass_("IPv6 loopback Origin accepted (200) — validates Origin allowlist")
         else:

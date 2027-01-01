@@ -8,6 +8,7 @@ import threading
 import time
 
 from _harness import (
+    _admin_claim,
     _admin_post,
     _send_proxy_request_stream,
     fail,
@@ -304,6 +305,7 @@ def test_compat_config_swap_during_retry():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         result = {}
 
         def worker():
@@ -321,7 +323,7 @@ def test_compat_config_swap_during_retry():
             }
         }
         switch_status, switch_data = _admin_post(
-            proxy_port, "/admin/api/switch", switch_body)
+            proxy_port, "/admin/api/switch", switch_body, session_token=token)
         t.join(30)
         if switch_status != 200:
             fail("admin switch failed during in-flight retry: %s %s"

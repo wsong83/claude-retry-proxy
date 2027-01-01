@@ -452,8 +452,14 @@ def scan(root, quarantine_root):
         # unreadable-directory fail with zero readable .py files must fall
         # through to the counted summary below -- it is exit 1 by contract
         # (the docstring's exit-code table), never a silent corpus-empty PASS.
-        print("check_spawn_isolation: root=%s | corpus empty | PASS"
-              % clean(root))
+        # One summary grammar for every pass branch: the counted tail is
+        # printed here too, keeping the `corpus empty` marker -- the suite's
+        # hook requires both `, 0 fail,` on the live corpus and the
+        # `corpus empty` marker on its synthetic empty-corpus probe.
+        print("check_spawn_isolation: root=%s | %d spawners, %d fail, "
+              "%d exempt, %d skip | PASS (corpus empty)"
+              % (clean(root), stats["spawners"], stats["fail"], stats["exempt"],
+                 stats["skip"]))
         return 0
 
     print("check_spawn_isolation: root=%s | %d spawners, %d fail, %d exempt, "
@@ -513,8 +519,12 @@ def main(argv=None):
             print("ERROR: --path is not a directory: %s" % clean(root),
                   file=sys.stderr)
             return 2
-        print("check_spawn_isolation: root=%s | corpus absent | PASS"
-              % clean(root))
+        # Same one-summary-grammar contract as the empty-corpus branch: the
+        # counted tail rides alongside the `corpus absent` marker (nothing was
+        # scanned, so the zeros are exact); the suite's hook asserts `,
+        # 0 fail,` and the `corpus absent` visibility marker.
+        print("check_spawn_isolation: root=%s | 0 spawners, 0 fail, 0 exempt, "
+              "0 skip | PASS (corpus absent)" % clean(root))
         return 0
     try:
         os.listdir(root)

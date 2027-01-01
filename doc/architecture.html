@@ -94,9 +94,10 @@ deliberately unarmed too (folded 2026-12-08, not fixed): a client that stops rea
 response while holding the connection blocks <code>wfile.write</code>/<code>sendall</code>
 forever — arming writes would be the handler-class-level timeout shape, rejected because it
 would arm every socket operation for the connection's life, next to the
-<code>_DISCONNECT_ERRORS</code> misread-retry trap. The admin switch branch answers the same
+<code>_DISCONNECT_ERRORS</code> misread-retry trap. The admin switch and session branches answer
+the same
 condition
-with its flat <code>{"error", "code"}</code> shape — see
+with the flat <code>{"error", "code"}</code> shape — see
 <a href="operations.html#admin">operations.html#admin</a>.</p>
 </div>
 
@@ -373,8 +374,9 @@ must stay JSON-escaped.</p>
 <tr><td><code>inbound_body_timeout</code></td><td><code>api_error</code></td><td>408</td>
     <td>The client declared a body and then delivered no byte of it within
         <code>PROXY_READ_TIMEOUT</code> — the inbound read is bounded per read gap (see
-        <a href="#request-path">the request path</a>). Both read sites answer it; the admin
-        switch branch uses its flat <code>{"error", "code"}</code> shape instead of this
+        <a href="#request-path">the request path</a>). All three read sites answer it; the admin
+        switch and session branches use the flat <code>{"error", "code"}</code> shape instead of
+        this
         envelope (see <a href="operations.html#admin">operations.html#admin</a>). The
         connection closes on the timeout, so a still-sending client may observe the reset
         rather than the 408</td></tr>
@@ -402,6 +404,15 @@ must stay JSON-escaped.</p>
         retry the reload. Distinct from the single-flight refusal, because no swap is in progress at
         that point. See
         <a href="#config-swap">Configuration snapshots and drain-and-swap</a></td></tr>
+<tr><td><code>admin_session_retired</code></td><td><code>api_error</code></td><td>409</td>
+    <td>A switch or reload write carried a foreign, retired, or absent <code>X-Admin-Session</code>
+        token — both config writes are gated on the single active admin session (claimed via
+        <code>POST /admin/api/session</code>, newest claimant wins; every earlier token retired).
+        Checked at three points — the entry gate, a pre-drain re-check, and the install-time
+        re-check inside the drain lock — and refused with <strong>no swap performed</strong> and
+        no disk write at any of them. See
+        <a href="operations.html#admin">operations.html#admin</a> and
+        <a href="#admin-session">the session-state section</a></td></tr>
 <tr><td><code>response_frame_encode_failure</code></td><td><code>api_error</code></td>
     <td>SSE event</td>
     <td>A synthesized SSE frame cannot be serialized; sent as an <code>event: error</code> frame
@@ -415,8 +426,12 @@ must stay JSON-escaped.</p>
 
 <p>The <strong>admin surface is deliberately not converted</strong>: its bodies keep their
 original flat shapes, because the admin page is the proxy's own UI rather than an
-Anthropic-compatible endpoint. The one exception is an unmatched admin <code>GET</code>, which
-falls through the shared <code>do_GET</code> default and therefore does return the envelope.</p>
+Anthropic-compatible endpoint. The exceptions are the three press-path 409s —
+<code>config_swap_in_progress</code>, <code>config_reload_stale</code>, and
+<code>admin_session_retired</code> — which are envelope-carried so both the admin page and
+<code>claude-retry-proxy reload</code> can unwrap the same <code>error</code> object they already
+handle; and an unmatched admin <code>GET</code>, which falls through the shared
+<code>do_GET</code> default and therefore returns the envelope too.</p>
 
 <p>Two client-visible consequences are worth knowing. The give-up status for a lost connection
 changed from a literal <code>0</code> — not a valid HTTP status, and unparseable by most clients
@@ -836,6 +851,63 @@ bypass the swap gate entirely and are the immediate remedy: <code>claude-retry-p
 (kills the process) and <code>POST /admin/shutdown</code> (which never checks the flag). Nothing
 else releases writers.
 </div>
+
+<!-- Owns the admin single-active-page session fact: the _AdminSession leaf, why the write gate
+     is server-side, claim-vs-install atomicity under the drain lock, and the mid-drain-claim
+     residual. operations.html#admin links here. -->
+<h2 id="admin-session">The admin single-active-page session</h2>
+
+<p>Two admin pages open at once once held independently stale tier baselines, and a switch had no
+staleness guard — only the reload path had one — so the page pressing second could write a
+pre-swap baseline back over a completed swap. Since the single-active-page session
+(2027-01-01, plan <code>2027-01-01-admin-single-active-page</code>) at most one page's writes are
+accepted. A server cannot close or repaint a tab it did not open, so the deliverable is
+deliberately a refusal contract, not tab management: the retired page warns and greys itself out;
+reloading the page is the only recovery.</p>
+
+<p>The state lives in a stdlib-only leaf, <code>src/claude_retry_proxy/admin_session.py</code>,
+as an owned <code>_AdminSession</code> singleton — the same pattern as the nudge store and the
+drain singleton. It holds the active token, a monotonically increasing claims
+<code>generation</code>, and its own lock. <code>claim()</code> mints a
+<code>secrets.token_hex(16)</code> token, records it active, retires every earlier token
+(newest claimant wins), and returns <code>(token, generation)</code>.
+<code>is_active(token)</code> is total — it never raises, even on the pre-first-claim
+<code>None</code> state or a non-ASCII header value, because it guards types first and compares
+bytes via <code>hmac.compare_digest</code>. The token is page identity, not authentication: the
+surface stays localhost-only and Origin-checked, and a local process able to reach the port
+gains no new capability by claiming — it could already press the endpoints directly.</p>
+
+<p><strong>Why the write gate is server-side.</strong> The page-side gates (claim-on-load, the
+grey-out, the piggyback retirement check on every swap-status read) are UX; the enforcement is
+the server's. Both config writes compare <code>X-Admin-Session</code> against the active token
+at three points: the <strong>entry gate</strong> (before switch's body is read — a tokenless
+request must not earn a 64 KB read; immediately after reload's Origin check, since reload reads
+no body), a cheap <strong>pre-drain re-check</strong> (lock-free advisory read — the common race,
+a claim landing between gate and press, then costs no drain), and the authoritative
+<strong>install-time re-check</strong> first inside the Phase 3 drain-lock section. A failure at
+any point answers <code>409 admin_session_retired</code> with no swap performed and no disk
+write.</p>
+
+<p><strong>Claim-vs-install atomicity.</strong> Claims execute while holding the drain lock
+(<code>forwarder._drain.lock</code>) — the same lock the install-time re-check runs under — so a
+claim can never interleave between that re-check and the install: one of "the press installs" or
+"the claim wins and the press is refused" happens atomically. The ordering is documented at both
+ends: session mutations and the authoritative re-check run under the drain lock; the entry gate
+and the pre-drain re-check are lock-free advisory reads, where a stale read only defers the
+refusal to the next, authoritative checkpoint.</p>
+
+<p><strong>The mid-drain-claim residual, accepted and documented.</strong> A claim arriving while
+a swap is draining still cancels the press — but at Phase 3, after the drain has already run:
+the silence wait, the evictions, and the blocked admissions stand, and only the install is
+refused. Recovery is re-pressing from the new session. A claim landing between the advisory
+pre-drain re-check and the press itself costs one drain and then the same Phase 3 refusal. Both
+windows shrink to zero only at the authoritative checkpoint, which is why it exists.</p>
+
+<p>The <code>generation</code> counter is per-process: it resets to zero on restart. A page open
+across a restart retires at its next swap-status read — unless a post-restart claim has brought
+the counter back up to an equal value, in which case detection defers to the next press's
+authoritative <code>409</code>. Either outcome is fail-safe: the page recovers by reloading, and
+no nonce mechanism is wanted for a single-operator tool.</p>
 
 <!-- Owns the heartbeat-projection fact. operations.html#state links here. -->
 <h2 id="heartbeat">The heartbeat</h2>

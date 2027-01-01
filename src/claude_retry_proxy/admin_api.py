@@ -1,16 +1,26 @@
 """The admin control plane: the /admin/ page, its API endpoints, and their guard.
 
-``AdminHandlerMixin`` carries the eight admin request handlers -- five GET
+``AdminHandlerMixin`` carries the nine admin request handlers -- five GET
 endpoints (the page, the config document, the live swap status, the provider
-list, and the per-provider mode detail) and three POST endpoints (shutdown,
-tier switch, catalog reload). ``ProxyHandler`` inherits it ahead of
-``ChatSSEHandlerMixin`` and ``BaseHTTPRequestHandler``; ``do_GET``/``do_POST``
-keep the route guards and delegate each admin branch here.
+list, and the per-provider mode detail) and four POST endpoints (shutdown,
+tier switch, catalog reload, session claim). ``ProxyHandler`` inherits it
+ahead of ``ChatSSEHandlerMixin`` and ``BaseHTTPRequestHandler``;
+``do_GET``/``do_POST`` keep the route guards and delegate each admin branch
+here.
+
+The press paths carry three distinct 409s: ``config_swap_in_progress``
+(single-flight), ``config_reload_stale`` (a reload's gated candidate predates
+a concurrent switch), and ``admin_session_retired`` (a config write carried a
+foreign, retired, or absent page-claim token). The new one is the third
+envelope-carried admin error alongside the two existing ones; the admin
+surface's other rejections (403/413/408/nesting) keep their flat shapes.
 
 Process state is read attribute-form from ``runtime_state``: the moved branches'
 state cannot live in this module (``server.py`` is this module's parent and is
 never imported), and a bare global would bind to the defining module and
-silently fork the live config on the first switch press.
+silently fork the live config on the first switch press. The admin session
+state lives in the stdlib-only ``admin_session`` leaf and is reached
+attribute-form through its ``_session`` singleton.
 """
 
 import json
@@ -20,6 +30,7 @@ import threading
 import time
 import uuid
 
+from . import admin_session
 from . import forwarder
 from . import runtime_state
 from .config import (load_models_document, models_path_for, validate_config,
@@ -78,6 +89,44 @@ def _validate_csrf_origin(handler, port):
         "http://[::1]:{}".format(port),
     ]
     return origin in valid_origins
+
+
+# Fixed admin_session_retired message — a constant, so a submitted header
+# value is never interpolated into any error body, stderr line, or trace
+# field.
+_ADMIN_SESSION_RETIRED_MESSAGE = (
+    "the admin session is no longer active; reload the admin page to take "
+    "control")
+
+
+def _send_admin_session_retired(handler):
+    """Answer 409 admin_session_retired (the third envelope-carried 409).
+
+    The refusal uses the standard Anthropic envelope and a fixed constant
+    message — the submitted `X-Admin-Session` value never appears anywhere.
+    """
+    handler._send_response(409, _error_body(
+        "api_error", "admin_session_retired",
+        _ADMIN_SESSION_RETIRED_MESSAGE, str(uuid.uuid4())))
+
+
+def _require_active_session(handler):
+    """Gate an admin config write on the active page-claim token.
+
+    Parses `X-Admin-Session` ONCE here and returns `(True, token)` when it
+    names the active token; the caller threads that token to the pre-drain
+    and Phase 3 re-checks (never re-read from `headers` later). Otherwise
+    sends the 409 refusal and returns `(False, None)`; the caller returns
+    without performing the write.
+
+    Lock-free advisory read: the authoritative re-check runs under
+    `forwarder._drain.lock` (see the switch gate's lock-ordering note).
+    """
+    token = handler.headers.get(admin_session.ADMIN_SESSION_HEADER)
+    if admin_session._session.is_active(token):
+        return True, token
+    _send_admin_session_retired(handler)
+    return False, None
 
 
 class AdminHandlerMixin:
@@ -148,6 +197,7 @@ class AdminHandlerMixin:
             "inflight": inflight,
             "silence_s": silence_s,
             "budget_s": SETTINGS.swap_silence_timeout,
+            "generation": admin_session._session.generation(),
         }).encode("utf-8"))
         return
 
@@ -218,6 +268,80 @@ class AdminHandlerMixin:
         threading.Thread(target=_delayed_shutdown, daemon=True).start()
         return
 
+    def _admin_handle_session(self):
+        # localhost-only check
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"forbidden"}')
+            return
+
+        # CSRF check
+        if not _validate_csrf_origin(self, SETTINGS.port):
+            self._send_response(403, b'{"error":"forbidden: invalid Origin"}')
+            return
+
+        # Same bounded admin-body discipline as switch, with one deliberate
+        # hardening: int() accepts a negative Content-Length ("-1"), so this
+        # branch rejects content_length < 0 with the existing 400 (switch's
+        # existing behavior is left unchanged).
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except (ValueError, TypeError):
+            self._send_response(400, b'{"error":"invalid Content-Length"}')
+            return
+        if content_length < 0:
+            self._send_response(400, b'{"error":"invalid Content-Length"}')
+            return
+        if content_length > ADMIN_BODY_LIMIT:
+            self._send_response(413, b'{"error":"request body too large"}')
+            return
+
+        request_id = str(uuid.uuid4())
+        read_start = time.time()
+        # The body is read and DISCARDED: the claim takes no input, and
+        # reading it keeps the admin-surface invariant uniform (no
+        # unread-bytes/RST edge). No parse, therefore no nesting scan.
+        body = read_body_bounded(self, content_length)
+        if body is None:
+            error_msg = "inbound body read timed out"
+            # Traced BEFORE the send — same shape as the switch branch.
+            log_trace({
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "event": "request",
+                "request_id": request_id,
+                "method": self.command,
+                "path": self.path,
+                "model": "unknown",
+                "status": "failure",
+                "http_status": 408,
+                "retries": 0,
+                "total_latency_sec": round(time.time() - read_start, 3),
+                "first_byte_latency_ms": None,
+                "error": error_msg
+            })
+            self._send_response(
+                408,
+                b'{"error":"inbound body read timed out",'
+                b'"code":"inbound_body_timeout"}')
+            return
+
+        # Lock ordering: session mutations (this claim) and the
+        # authoritative Phase 3 install-time re-check run under
+        # forwarder._drain.lock, so a claim can never interleave between a
+        # press's re-check and its install. The entry gate and the pre-drain
+        # re-check are lock-free advisory reads (a stale advisory read only
+        # defers the refusal to the next, authoritative checkpoint). The
+        # session instance lock is inner — taken only inside claim().
+        with forwarder._drain.lock:
+            token, generation = admin_session._session.claim()
+        self._send_response(200, json.dumps({
+            "token": token,
+            "generation": generation,
+        }).encode("utf-8"))
+        return
+
     def _admin_handle_switch(self):
         # localhost-only check
         if self.client_address[0] not in ("127.0.0.1", "::1"):
@@ -230,6 +354,23 @@ class AdminHandlerMixin:
         # CSRF check
         if not _validate_csrf_origin(self, SETTINGS.port):
             self._send_response(403, b'{"error":"forbidden: invalid Origin"}')
+            return
+
+        # Session gate: only the active admin page's writes are accepted.
+        # Runs BEFORE the Content-Length/body read — a tokenless request
+        # must not earn a 64 KB read. The refused request's declared body is
+        # left unread, the same accepted edge as the existing 403/413
+        # refusals. The token is parsed from the header ONCE here and
+        # threaded to the pre-drain and Phase 3 re-checks.
+        #
+        # Lock ordering: session mutations (the claim) and the authoritative
+        # Phase 3 install-time re-check run under forwarder._drain.lock; this
+        # entry gate and the pre-drain re-check are lock-free advisory reads
+        # (a stale advisory read only defers the refusal to the next,
+        # authoritative checkpoint). The session instance lock serializes
+        # claim internals only (inner, inside claim()).
+        active, token = _require_active_session(self)
+        if not active:
             return
 
         # Read and validate body size
@@ -417,6 +558,13 @@ class AdminHandlerMixin:
         # legitimately continue on the old mapping.
         response_status = None
         response_body = None
+        # Pre-drain re-check (lock-free advisory read): a claim that landed
+        # between the gate and here then costs no drain at all. Residual: a
+        # claim landing between this read and the press itself costs one
+        # drain, then the Phase 3 refusal — no swap ever installs.
+        if not admin_session._session.is_active(token):
+            _send_admin_session_retired(self)
+            return
         drain = forwarder._drain.drain()
         if drain is None:
             # Single-flight: a swap is already in progress. The guard and
@@ -434,6 +582,20 @@ class AdminHandlerMixin:
         # Phase 3: Perform the swap
         try:
             with forwarder._drain.lock:
+                # Authoritative install-time session re-check FIRST, before
+                # any epoch comparison: a claim that landed while this press
+                # drained cancels it here — no swap, no bump_epoch(), no disk
+                # write. Precedence: admin_session_retired is checked first
+                # so a retired session never proceeds to epoch logic;
+                # config_reload_stale remains reachable for an active session
+                # (it guards the different switch-vs-reload staleness race).
+                # Claims execute under this same lock, so a claim can never
+                # interleave between this re-check and the install below.
+                if not admin_session._session.is_active(token):
+                    response_status = 409
+                    response_body = _error_body(
+                        "api_error", "admin_session_retired",
+                        _ADMIN_SESSION_RETIRED_MESSAGE, str(uuid.uuid4()))
                 # The snapshot validated above was taken before this press
                 # owned the swap, so a reload that finished in between can
                 # have replaced the catalog it was checked against -- and
@@ -516,6 +678,15 @@ class AdminHandlerMixin:
         # CSRF check
         if not _validate_csrf_origin(self, SETTINGS.port):
             self._send_response(403, b'{"error":"forbidden: invalid Origin"}')
+            return
+
+        # Session gate: only the active admin page's writes are accepted.
+        # Reload reads no request body at all, so the gate sits immediately
+        # after the Origin check. The token is parsed from the header ONCE
+        # here and threaded to the pre-drain and Phase 3 re-checks (the
+        # same lock-ordering note as the switch gate).
+        active, token = _require_active_session(self)
+        if not active:
             return
 
         # Reload the provider catalog from models.json. Tiers are not
@@ -611,6 +782,13 @@ class AdminHandlerMixin:
 
         # Drain-and-swap: pause admissions and wait for in-flight work
         # (see /admin/api/switch).
+        # Pre-drain re-check (lock-free advisory read): a claim that landed
+        # between the gate and here then costs no drain at all. Residual: a
+        # claim landing between this read and the press itself costs one
+        # drain, then the Phase 3 refusal — no swap ever installs.
+        if not admin_session._session.is_active(token):
+            _send_admin_session_retired(self)
+            return
         drain = forwarder._drain.drain()
         if drain is None:
             # Single-flight, shared with /admin/api/switch: the guard and
@@ -627,7 +805,21 @@ class AdminHandlerMixin:
         # Phase 3: swap in the gated candidate and bump the epoch.
         try:
             with forwarder._drain.lock:
-                if forwarder._drain._config_epoch != gated_epoch:
+                # Authoritative install-time session re-check FIRST, before
+                # any epoch comparison: a claim that landed while this press
+                # drained cancels it here — no swap, no bump_epoch(), no disk
+                # write. Precedence: admin_session_retired is checked first
+                # so a retired session never proceeds to epoch logic;
+                # config_reload_stale remains reachable for a still-active
+                # session (it guards the switch-vs-reload staleness race).
+                # Claims execute under this same lock, so a claim can never
+                # interleave between this re-check and the install below.
+                if not admin_session._session.is_active(token):
+                    response_status = 409
+                    response_body = _error_body(
+                        "api_error", "admin_session_retired",
+                        _ADMIN_SESSION_RETIRED_MESSAGE, str(uuid.uuid4()))
+                elif forwarder._drain._config_epoch != gated_epoch:
                     # A concurrent /admin/api/switch completed a swap
                     # between the gate above and this install, so
                     # `candidate`'s tiers predate it: installing them would

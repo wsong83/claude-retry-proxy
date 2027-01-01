@@ -5,6 +5,7 @@ Part of the claude-retry-proxy suite; runnable standalone.
 
 import json
 from _harness import (
+    _admin_claim,
     _admin_post,
     _mode_tiers,
     _send_proxy_request,
@@ -300,11 +301,13 @@ def test_nesting_limit_admin_body():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=10)
         try:
             conn.request("POST", "/admin/api/switch", body=body, headers={
                 "Content-Type": "application/json",
                 "Origin": "http://127.0.0.1:{}".format(proxy_port),
+                "X-Admin-Session": token,
             })
             resp = conn.getresponse()
             status = resp.status
@@ -345,7 +348,8 @@ def test_nesting_limit_admin_body():
             return
         pass_(">limit admin body -> flat 400 with code nesting_limit_exceeded")
 
-        status, text = _admin_post(proxy_port, "/admin/api/reload", {})
+        status, text = _admin_post(proxy_port, "/admin/api/reload", {},
+                                   session_token=token)
         if status != 200:
             fail("a normal admin body must still be served, got {} ({!r})".format(
                 status, text[:200]))

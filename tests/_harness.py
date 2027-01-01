@@ -876,13 +876,19 @@ def _send_proxy_request(port, path="/v1/messages", body=None, headers=None):
 
 
 
-def _admin_post(proxy_port, path, body, origin=None, timeout=10):
+def _admin_post(proxy_port, path, body, origin=None, timeout=10,
+                session_token=None):
     """POST to admin API with CSRF Origin header. Returns (status, data).
 
     `timeout` bounds the whole exchange. A switch/reload drain is unbounded by
     design (it waits for in-flight work to finish), so a test whose switch
     legitimately waits out a live stream must raise this past the 10 s default
     — otherwise the client gives up while the server-side swap still succeeds.
+
+    `session_token`, when supplied (not None), rides the request as the
+    X-Admin-Session header — the admin write gate's page-claim token. A
+    tokenless call omits the header entirely (the refusal matrix's absent-token
+    arm relies on the header being absent, not empty).
 
     Transport failures are tolerated the way `_send_proxy_request` tolerates
     them: the caller receives (0, "<error text>") and fails an assertion that
@@ -897,6 +903,8 @@ def _admin_post(proxy_port, path, body, origin=None, timeout=10):
         headers["Origin"] = origin
     else:
         headers["Origin"] = "http://127.0.0.1:{}".format(proxy_port)
+    if session_token is not None:
+        headers["X-Admin-Session"] = session_token
     try:
         conn.request("POST", path, body=json.dumps(body), headers=headers)
         resp = conn.getresponse()
@@ -907,6 +915,41 @@ def _admin_post(proxy_port, path, body, origin=None, timeout=10):
     except Exception as e:
         conn.close()
         return 0, str(e)
+
+
+def _admin_claim(proxy_port, timeout=10):
+    """Claim an admin page session. Returns (status, token, generation).
+
+    POSTs /admin/api/session with the localhost Origin header and no body and
+    decodes the reply. On any non-200, transport failure, or malformed body it
+    returns (status, None, None) — the caller asserts on `status`/`token`.
+
+    Harness contract: claim ONCE per test/proxy and SHARE the token across
+    every press and every thread. A second claim retires the previous token
+    (newest claimant wins), which would 409 the press the test meant to
+    exercise.
+    """
+    import http.client as _hc
+    conn = _hc.HTTPConnection("127.0.0.1", proxy_port, timeout=timeout)
+    headers = {"Origin": "http://127.0.0.1:{}".format(proxy_port)}
+    try:
+        conn.request("POST", "/admin/api/session", headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "replace")
+        status = resp.status
+        conn.close()
+    except Exception as e:
+        conn.close()
+        return 0, None, None
+    if status != 200:
+        return status, None, None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return status, None, None
+    if not isinstance(data, dict):
+        return status, None, None
+    return status, data.get("token"), data.get("generation")
 
 
 

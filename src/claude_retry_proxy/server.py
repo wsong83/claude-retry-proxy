@@ -514,10 +514,12 @@ class ProxyHandler(AdminHandlerMixin, ChatSSEHandlerMixin, http.server.BaseHTTPR
         if self.path == "/admin/api/config":
             return self._admin_handle_config()
 
-        # Admin API: live config-swap status. Exactly five scalars, nothing
+        # Admin API: live config-swap status. Exactly six scalars, nothing
         # provider-, config- or request-derived, and no CORS headers — the
         # endpoint widens an existing (explicitly out-of-scope) local
-        # disclosure surface and must not widen it further.
+        # disclosure surface and must not widen it further. The sixth,
+        # `generation`, is the admin-session claims counter — global server
+        # state, like the drain fields.
         if self.path == "/admin/api/swap-status":
             return self._admin_handle_swap_status()
 
@@ -546,6 +548,10 @@ class ProxyHandler(AdminHandlerMixin, ChatSSEHandlerMixin, http.server.BaseHTTPR
         # Admin API: reload config from disk
         if self.path == "/admin/api/reload":
             return self._admin_handle_reload()
+
+        # Admin API: claim an admin page session (newest claimant wins)
+        if self.path == "/admin/api/session":
+            return self._admin_handle_session()
 
         request_id = str(uuid.uuid4())
 

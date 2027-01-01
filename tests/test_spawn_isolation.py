@@ -754,6 +754,17 @@ def test_spawn_isolation_corpus_hook():
                      "exit=%d stdout=%r" % (proc.returncode, proc.stdout[:400]))
             else:
                 pass_("absent corpus is visible: %s" % summary)
+            # Counted-tail contract (spawn-isolation-empty-corpus, Step 9):
+            # the vacuum branches print the same counted summary grammar as
+            # the non-empty branch, so ', 0 fail,' rides alongside the marker.
+            if proc.returncode == 0 and summary is not None and \
+                    "corpus absent" in summary:
+                if ", 0 fail," not in summary:
+                    fail("absent corpus: summary lacks the counted tail "
+                         "', 0 fail,': %r" % summary)
+                else:
+                    pass_("absent corpus carries the counted tail: %s"
+                          % summary)
 
         empty = _fixture_dir(base, "empty")
         proc = _run("corpus-empty", ["--path", empty])
@@ -765,6 +776,17 @@ def test_spawn_isolation_corpus_hook():
                      "exit=%d stdout=%r" % (proc.returncode, proc.stdout[:400]))
             else:
                 pass_("empty corpus is visible: %s" % summary)
+            # Counted-tail contract (spawn-isolation-empty-corpus, Step 9):
+            # the vacuum branches print the same counted summary grammar as
+            # the non-empty branch, so ', 0 fail,' rides alongside the marker.
+            if proc.returncode == 0 and summary is not None and \
+                    "corpus empty" in summary:
+                if ", 0 fail," not in summary:
+                    fail("empty corpus: summary lacks the counted tail "
+                         "', 0 fail,': %r" % summary)
+                else:
+                    pass_("empty corpus carries the counted tail: %s"
+                          % summary)
     finally:
         shutil.rmtree(base, ignore_errors=True)
 

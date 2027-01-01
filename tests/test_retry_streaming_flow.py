@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from _harness import PROXY_SERVER, _admin_post, _create_test_config, _create_test_keys, _create_test_keys_plain, _drain_child_stderr, _mode_tiers, _read_child_stderr, _send_proxy_request, _send_proxy_request_stream, _start_mode_proxy, _start_proxy_server_directly, _trace_events_named, _wait_admin_swapping, _wait_for_trace_events, _wait_upstream_request, fail, find_free_port, pass_, run_cli
+from _harness import PROXY_SERVER, _admin_claim, _admin_post, _create_test_config, _create_test_keys, _create_test_keys_plain, _drain_child_stderr, _mode_tiers, _read_child_stderr, _send_proxy_request, _send_proxy_request_stream, _start_mode_proxy, _start_proxy_server_directly, _trace_events_named, _wait_admin_swapping, _wait_for_trace_events, _wait_upstream_request, fail, find_free_port, pass_, run_cli
 
 
 # ===========================================================================
@@ -543,6 +543,7 @@ def test_response_mode_swap_aborts_sse_fallback():
         fail("Failed to set up test")
         return
     try:
+        _, token, _ = _admin_claim(proxy_port)
         out = {}
 
         def worker():
@@ -567,7 +568,8 @@ def test_response_mode_swap_aborts_sse_fallback():
         sw = threading.Thread(
             target=lambda: switch_out.update(zip(
                 ("status", "data"),
-                _admin_post(proxy_port, "/admin/api/switch", switch_body))),
+                _admin_post(proxy_port, "/admin/api/switch", switch_body,
+                            session_token=token))),
             daemon=True)
         sw.start()
         if _wait_admin_swapping(proxy_port) is None:
